@@ -381,7 +381,10 @@ MacOSFontEntry::~MacOSFontEntry()
     }
 #if !defined(MAC_OS_X_VERSION_10_6) || (MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_X_VERSION_10_6)
     if (mContainerRef) {
-        ATSFontDeactivate(mContainerRef, nullptr, kATSOptionFlagsDefault);
+        // The web font was activated privately without notification; a
+        // notification here would make every font list rebuild itself (all
+        // cmaps re-read, font and word caches flushed, global reflow).
+        ATSFontDeactivate(mContainerRef, nullptr, kATSOptionFlagsDoNotNotify);
     }
 #endif
 }
@@ -1520,6 +1523,13 @@ gfxMacPlatformFontList::ATSNotification(ATSFontNotificationInfoRef aInfo,
 {
     gfxMacPlatformFontList* fl =  static_cast<gfxMacPlatformFontList*>(aUserArg);
 
+    // InitFontList() clears the families before InitFontListForPlatform()
+    // compares generations, so that check never skips a rebuild; compare
+    // here instead and ignore notifications that changed nothing.
+    if (uint32_t(::ATSGetGeneration()) == fl->mATSGeneration) {
+        return;
+    }
+
     // xxx - should be carefully pruning the list of fonts, not rebuilding it from scratch
     fl->UpdateFontList();
 
@@ -2015,7 +2025,7 @@ ActivateValidatedLegacyMacATSFont(const uint8_t* aFontData, uint32_t aLength,
         CFRelease(postScriptName);
     }
     if (!valid) {
-        ATSFontDeactivate(*aContainer, nullptr, kATSOptionFlagsDefault);
+        ATSFontDeactivate(*aContainer, nullptr, kATSOptionFlagsDoNotNotify);
         *aContainer = 0;
         *aFont = kInvalidFont;
     }
