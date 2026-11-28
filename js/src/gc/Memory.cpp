@@ -62,7 +62,16 @@ SystemPageSize()
 static bool
 DecommitEnabled()
 {
+#if defined(XP_DARWIN) && (defined(__ppc__) || defined(__powerpc__))
+    // Mac OS X 10.4 and 10.5 treat madvise(MADV_DONTNEED) as advice only and
+    // free nothing, but the call still clips the VM map entry of the chunk.
+    // Decommitting arena by arena split the map into thousands of entries,
+    // and since these kernels search the map linearly on every page fault
+    // and VM call, that cost more CPU time than anything it could save.
+    return false;
+#else
     return pageSize == ArenaSize;
+#endif
 }
 
 /*
