@@ -8,6 +8,9 @@
 #include "mozilla/MemoryReporting.h"
 #include "mozilla/PodOperations.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
 #include "jshashutil.h"
 #include "jsstr.h"
 #ifdef DEBUG
@@ -24,6 +27,7 @@
 #include "vm/MatchPairs.h"
 #include "vm/RegExpStatics.h"
 #include "vm/StringBuffer.h"
+#include "vm/Time.h"
 #include "vm/TraceLogging.h"
 #ifdef DEBUG
 #include "vm/Unicode.h"
@@ -1179,6 +1183,85 @@ RegExpShared::compileIfNecessary(JSContext* cx, MutableHandleRegExpShared re,
     return compile(cx, re, input, mode, force);
 }
 
+// Diagnostics: with MOZ_REGEXP_LOG=<file>, executions that take longer than
+// half a second and every fallback from native code to the bytecode interpreter
+// are appended to that file (thread, time, pattern, input length and start).
+static FILE*
+RegExpLogFile()
+{
+    static FILE* file = nullptr;
+    static bool checked = false;
+    if (!checked) {
+        checked = true;
+        if (const char* path = getenv("MOZ_REGEXP_LOG"))
+            file = fopen(path, "a");
+    }
+    return file;
+}
+
+template <typename CharT>
+static size_t
+CopyPrintable(const CharT* chars, size_t length, char* out, size_t max)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < length && n < max; i++) {
+        char16_t c = chars[i];
+        out[n++] = (c >= 32 && c < 127 && c != '"') ? char(c) : '?';
+    }
+    out[n] = 0;
+    return n;
+}
+
+static void
+CopyPrintable(JSLinearString* str, char* out, size_t max)
+{
+    JS::AutoCheckCannotGC nogc;
+    if (str->hasLatin1Chars())
+        CopyPrintable(str->latin1Chars(nogc), str->length(), out, max);
+    else
+        CopyPrintable(str->twoByteChars(nogc), str->length(), out, max);
+}
+
+namespace {
+
+class MOZ_STACK_CLASS AutoRegExpLog
+{
+    JSContext* cx_;
+    HandleRegExpShared re_;
+    HandleLinearString input_;
+    int64_t start_;
+
+  public:
+    const char* what;
+    int attempts;
+    bool always;
+
+    AutoRegExpLog(JSContext* cx, HandleRegExpShared re, HandleLinearString input)
+      : cx_(cx), re_(re), input_(input), start_(RegExpLogFile() ? PRMJ_Now() : 0),
+        what("native"), attempts(0), always(false)
+    {}
+
+    ~AutoRegExpLog() {
+        if (!start_)
+            return;
+        int64_t usec = PRMJ_Now() - start_;
+        if (!always && usec < 500 * PRMJ_USEC_PER_MSEC)
+            return;
+        char pattern[241], text[61];
+        CopyPrintable(re_->getSource(), pattern, 240);
+        CopyPrintable(input_, text, 60);
+        fprintf(RegExpLogFile(),
+                "%lld %s %s ms=%lld attempts=%d input=%u pattern_length=%u /%s/ start=\"%s\"\n",
+                (long long)(PRMJ_Now() / PRMJ_USEC_PER_MSEC),
+                cx_->runtime()->parentRuntime ? "worker" : "main", what,
+                (long long)(usec / PRMJ_USEC_PER_MSEC), attempts, unsigned(input_->length()),
+                unsigned(re_->getSource()->length()), pattern, text);
+        fflush(RegExpLogFile());
+    }
+};
+
+} // anonymous namespace
+
 /* static */ RegExpRunStatus
 RegExpShared::execute(JSContext* cx, MutableHandleRegExpShared re, HandleLinearString input,
                       size_t start, MatchPairs* matches, size_t* endIndex)
@@ -1263,10 +1346,14 @@ RegExpShared::execute(JSContext* cx, MutableHandleRegExpShared re, HandleLinearS
         return RegExpRunStatus_Success;
     }
 
+    AutoRegExpLog log(cx, re, input);
     for (int attempt = 0; ; attempt++) {
         jit::JitCode* code = re->compilation(mode, input->hasLatin1Chars()).jitCode;
-        if (!code)
+        if (!code) {
+            log.what = "interpreter";
             break;
+        }
+        log.attempts = attempt + 1;
 
         RegExpRunStatus result;
         {
@@ -1298,8 +1385,11 @@ RegExpShared::execute(JSContext* cx, MutableHandleRegExpShared re, HandleLinearS
             bool interrupted = cx->runtime()->hasPendingInterrupt();
             if (!jit::CheckOverRecursed(cx))
                 return RegExpRunStatus_Error;
-            if (!interrupted || attempt >= RegExpMaxNativeRetries)
+            if (!interrupted || attempt >= RegExpMaxNativeRetries) {
+                log.what = interrupted ? "interpreter-after-interrupts" : "interpreter-after-error";
+                log.always = true;
                 break;
+            }
             // Handling the interrupt may have run a shrinking GC, which
             // discards native regexp code.
             if (!compileNativeIfNecessary(cx, re, input, mode))
