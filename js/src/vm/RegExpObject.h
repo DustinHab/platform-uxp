@@ -125,7 +125,13 @@ class RegExpShared : public gc::TenuredCell
         ReadBarriered<jit::JitCode*> jitCode;
         uint8_t* byteCode;
 
-        RegExpCompilation() : byteCode(nullptr) {}
+        // Tier-up state: how often this compilation was executed, and whether
+        // native code generation was attempted and is not possible (pattern too
+        // large, native regexps disabled, executable memory exhausted).
+        uint32_t uses;
+        bool nativeUnavailable;
+
+        RegExpCompilation() : byteCode(nullptr), uses(0), nativeUnavailable(false) {}
 
         bool compiled(ForceByteCodeEnum force = DontForceByteCode) const {
             return byteCode || (force == DontForceByteCode && jitCode);
@@ -166,6 +172,11 @@ class RegExpShared : public gc::TenuredCell
     static bool compileIfNecessary(JSContext* cx, MutableHandleRegExpShared res,
                                    HandleLinearString input, CompilationMode mode,
                                    ForceByteCodeEnum force);
+
+    // Make sure native code exists for this compilation, unless it cannot be
+    // generated. Bytecode compiled earlier does not count.
+    static bool compileNativeIfNecessary(JSContext* cx, MutableHandleRegExpShared res,
+                                         HandleLinearString input, CompilationMode mode);
 
     const RegExpCompilation& compilation(CompilationMode mode, bool latin1) const {
         return compilationArray[CompilationIndex(mode, latin1)];

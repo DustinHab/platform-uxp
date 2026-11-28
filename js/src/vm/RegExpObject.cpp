@@ -952,6 +952,14 @@ js::StringHasRegExpMetaChars(JSLinearString* str)
 
 /* RegExpShared */
 
+// Inputs at least this long get native code on the first execution (V8 uses
+// the same threshold for its regexp tier-up).
+static const size_t RegExpTierUpInputLength = 1000;
+
+// How often an interrupted native regexp is restarted in native code before
+// falling back to the bytecode interpreter.
+static const int RegExpMaxNativeRetries = 8;
+
 RegExpShared::RegExpShared(JSAtom* source, RegExpFlag flags)
   : source(source), flags(flags), canStringMatch(false), parenCount(0),
     numNamedCaptures_(0), groupsTemplate_(nullptr)
@@ -1132,10 +1140,26 @@ RegExpShared::compile(JSContext* cx, MutableHandleRegExpShared re, HandleAtom pa
         compilation.jitCode = code.jitCode;
     } else if (code.byteCode) {
         MOZ_ASSERT(tables.empty(), "RegExpInterpreter does not use data tables");
+        // Native code was requested but could not be generated: remember that,
+        // so tier-up does not try again on every execution.
+        if (force == DontForceByteCode)
+            compilation.nativeUnavailable = true;
+        if (compilation.byteCode)
+            js_free(compilation.byteCode);
         compilation.byteCode = code.byteCode;
     }
 
     return true;
+}
+
+/* static */ bool
+RegExpShared::compileNativeIfNecessary(JSContext* cx, MutableHandleRegExpShared re,
+                                       HandleLinearString input, CompilationMode mode)
+{
+    const RegExpCompilation& comp = re->compilation(mode, input->hasLatin1Chars());
+    if (comp.jitCode || comp.nativeUnavailable)
+        return true;
+    return compile(cx, re, input, mode, DontForceByteCode);
 }
 
 /* static */ bool
@@ -1157,10 +1181,30 @@ RegExpShared::execute(JSContext* cx, MutableHandleRegExpShared re, HandleLinearS
     TraceLoggerThread* logger = TraceLoggerForMainThread(cx->runtime());
 
     CompilationMode mode = matches ? Normal : MatchOnly;
+    bool latin1 = input->hasLatin1Chars();
 
-    /* Compile the code at point-of-use. */
-    if (!compileIfNecessary(cx, re, input, mode, DontForceByteCode))
-        return RegExpRunStatus_Error;
+    /*
+     * Compile the code at point-of-use. As in V8, a regexp first runs in the
+     * bytecode interpreter and gets native code once it is executed again or
+     * the input is long. Generating native code is expensive on slow machines,
+     * and many regexps (often rebuilt with |new RegExp| on every call) are only
+     * executed once. Plain string patterns never need native code.
+     */
+    {
+        RegExpCompilation& comp = re->compilation(mode, latin1);
+        bool wantNative = comp.jitCode ||
+                          (!re->canStringMatch &&
+                           (comp.uses > 0 || input->length() >= RegExpTierUpInputLength));
+        if (comp.uses < UINT32_MAX)
+            comp.uses++;
+        if (wantNative) {
+            if (!compileNativeIfNecessary(cx, re, input, mode))
+                return RegExpRunStatus_Error;
+        } else {
+            if (!compileIfNecessary(cx, re, input, mode, ForceByteCode))
+                return RegExpRunStatus_Error;
+        }
+    }
 
     /*
      * Ensure sufficient memory for output vector.
@@ -1212,7 +1256,7 @@ RegExpShared::execute(JSContext* cx, MutableHandleRegExpShared re, HandleLinearS
         return RegExpRunStatus_Success;
     }
 
-    do {
+    for (int attempt = 0; ; attempt++) {
         jit::JitCode* code = re->compilation(mode, input->hasLatin1Chars()).jitCode;
         if (!code)
             break;
@@ -1232,13 +1276,24 @@ RegExpShared::execute(JSContext* cx, MutableHandleRegExpShared re, HandleLinearS
 
         if (result == RegExpRunStatus_Error) {
             // An 'Error' result is returned if a stack overflow guard or
-            // interrupt guard failed. If CheckOverRecursed doesn't throw, break
-            // out and retry the regexp in the bytecode interpreter, which can
-            // execute while tolerating future interrupts. Otherwise, if we keep
-            // getting interrupted we will never finish executing the regexp.
+            // interrupt guard failed. CheckOverRecursed throws on real
+            // over-recursion and otherwise handles the pending interrupt (GC
+            // request, watchdog). The regexp can then be retried in the
+            // bytecode interpreter, which tolerates future interrupts; if we
+            // kept getting interrupted in native code we would never finish.
+            // But on slow machines interrupts hit long-running regexps often
+            // and the interpreter is many times slower, so run the native code
+            // again a few times before giving up on it.
+            bool interrupted = cx->runtime()->hasPendingInterrupt();
             if (!jit::CheckOverRecursed(cx))
                 return RegExpRunStatus_Error;
-            break;
+            if (!interrupted || attempt >= RegExpMaxNativeRetries)
+                break;
+            // Handling the interrupt may have run a shrinking GC, which
+            // discards native regexp code.
+            if (!compileNativeIfNecessary(cx, re, input, mode))
+                return RegExpRunStatus_Error;
+            continue;
         }
 
         if (result == RegExpRunStatus_Success_NotFound)
@@ -1249,7 +1304,7 @@ RegExpShared::execute(JSContext* cx, MutableHandleRegExpShared re, HandleLinearS
         if (matches)
             matches->checkAgainst(length);
         return RegExpRunStatus_Success;
-    } while (false);
+    }
 
     // Compile bytecode for the RegExp if necessary.
     if (!compileIfNecessary(cx, re, input, mode, ForceByteCode))
