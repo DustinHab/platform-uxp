@@ -289,11 +289,18 @@ ec_GFp_validate_point(const mp_int *px, const mp_int *py, const ECGroup *group)
     }
     /* 4: Verify that the order of the curve times the publicValue
      *    is the point at infinity.
+     *    On curves of prime order (cofactor 1, as P-256, P-384 and P-521)
+     *    every point on the curve other than infinity has that order, so
+     *    steps 1 to 3 already imply it. It costs a full scalar
+     *    multiplication on every public key import, which on slow CPUs is
+     *    a large part of each certificate signature check.
      */
-    MP_CHECKOK(ECPoint_mul(group, &group->order, px, py, &pxt, &pyt));
-    if (ec_GFp_pt_is_inf_aff(&pxt, &pyt) != MP_YES) {
-        res = MP_NO;
-        goto CLEANUP;
+    if (group->cofactor != 1) {
+        MP_CHECKOK(ECPoint_mul(group, &group->order, px, py, &pxt, &pyt));
+        if (ec_GFp_pt_is_inf_aff(&pxt, &pyt) != MP_YES) {
+            res = MP_NO;
+            goto CLEANUP;
+        }
     }
 
     res = MP_YES;
