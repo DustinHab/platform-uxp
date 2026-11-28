@@ -287,7 +287,16 @@ ReserveProcessExecutableMemory(size_t bytes)
     // Note that randomAddr is just a hint: if the address is not available
     // mmap will pick a different address.
     void* randomAddr = ComputeRandomAllocationAddress();
-#ifdef PROT_MPROTECT
+#if defined(JS_CODEGEN_PPC_OSX)
+    // PPC JIT pages are permanently RWX (see ProtectionSettingToFlags), so map
+    // the whole region that way once. Committing and decommitting pages with
+    // MAP_FIXED mappings split it into hundreds of VM map entries, and the
+    // Mac OS X 10.4/10.5 kernel looks entries up with a linear search on
+    // every page fault and VM call, which then cost a large part of the CPU
+    // time on script-heavy pages.
+    void* p = MozTaggedAnonymousMmap(randomAddr, bytes, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                     MAP_PRIVATE | MAP_ANON, -1, 0, "js-executable-memory");
+#elif defined(PROT_MPROTECT)
     void* p = MozTaggedAnonymousMmap(randomAddr, bytes,
                                      PROT_MPROTECT(PROT_EXEC | PROT_WRITE | PROT_READ),
                                      MAP_PRIVATE | MAP_ANON,
@@ -325,6 +334,22 @@ ProtectionSettingToFlags(ProtectionSetting protection)
 #endif
 }
 
+#if defined(JS_CODEGEN_PPC_OSX)
+static void
+CommitPages(void* addr, size_t bytes, ProtectionSetting protection)
+{
+    // Already mapped RWX by ReserveProcessExecutableMemory; untouched and
+    // decommitted pages fill with zeroes on first use.
+}
+
+static void
+DecommitPages(void* addr, size_t bytes)
+{
+    // Give the physical pages back but keep the mapping, so that the region
+    // stays a single VM map entry (see ReserveProcessExecutableMemory).
+    msync(addr, bytes, MS_KILLPAGES);
+}
+#else
 static void
 CommitPages(void* addr, size_t bytes, ProtectionSetting protection)
 {
@@ -350,6 +375,7 @@ DecommitPages(void* addr, size_t bytes)
                                      -1, 0, "js-executable-memory");
     MOZ_RELEASE_ASSERT(addr == p);
 }
+#endif
 #endif
 
 template <size_t NumBits>
