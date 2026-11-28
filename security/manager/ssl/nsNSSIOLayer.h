@@ -146,6 +146,11 @@ private:
   bool      mNotedTimeUntilReady;
   bool      mFailedVerification;
 
+  // Results of IsAcceptableForHost per hostname. The server certificate cannot
+  // change after the handshake, and verifying the chain again for every pass
+  // over the HTTP/2 coalescing queue is expensive on slow machines.
+  nsDataHashtable<nsCStringHashKey, bool> mAcceptableHosts;
+
   // mKEA* are used in false start and http/2 detetermination
   // Values are from nsISSLSocketControl
   int16_t mKEAUsed;

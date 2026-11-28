@@ -372,6 +372,15 @@ nsNSSSocketInfo::IsAcceptableForHost(const nsACString& hostname, bool* _retval)
   if (mSentClientCert)
     return NS_OK;
 
+  // HTTP/2 coalescing asks again on every pass over the pending queue. The
+  // server certificate cannot change after the handshake, so answer from the
+  // results of earlier verifications for this connection.
+  bool acceptable;
+  if (mAcceptableHosts.Get(hostname, &acceptable)) {
+    *_retval = acceptable;
+    return NS_OK;
+  }
+
   // Ensure that the server certificate covers the hostname that would
   // like to join this connection
 
@@ -423,10 +432,12 @@ nsNSSSocketInfo::IsAcceptableForHost(const nsACString& hostname, bool* _retval)
                                       false, // save intermediates
                                       flags);
   if (result != mozilla::pkix::Success) {
+    mAcceptableHosts.Put(hostname, false);
     return NS_OK;
   }
 
   // All tests pass
+  mAcceptableHosts.Put(hostname, true);
   *_retval = true;
   return NS_OK;
 }
