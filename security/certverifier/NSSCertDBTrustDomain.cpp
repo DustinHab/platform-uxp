@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "ExtendedValidation.h"
 #include "NSSErrorsService.h"
@@ -17,6 +18,7 @@
 #include "mozilla/Assertions.h"
 #include "mozilla/Casting.h"
 #include "mozilla/PodOperations.h"
+#include "mozilla/StaticMutex.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/Unused.h"
 #include "nsNSSCertificate.h"
@@ -31,6 +33,7 @@
 #include "prmem.h"
 #include "prprf.h"
 #include "secerr.h"
+#include "sechash.h"
 
 #include "CNNICHashWhitelist.inc"
 #include "StartComAndWoSignData.inc"
@@ -913,20 +916,120 @@ NSSCertDBTrustDomain::CheckRSAPublicKeyModulusSizeInBits(
   return Success;
 }
 
+// Signature verification is the expensive part of building a certificate chain
+// on slow CPUs (a P-384 ECDSA verification takes many milliseconds on a G4),
+// and the same signatures are verified again and again: the intermediate CA
+// and the server certificate on every new connection, stapled OCSP responses.
+// Successful verifications are remembered, keyed by a SHA-256 hash over the
+// signature kind, the digest algorithm, the signed data, the signature and the
+// public key. The result depends on nothing else: policy checks (digest
+// algorithm, key size, validity) happen outside these functions and still run.
+namespace {
+
+const size_t kVerifiedSignatureCacheSize = 256;
+StaticMutex sVerifiedSignatureMutex;
+uint8_t sVerifiedSignatures[kVerifiedSignatureCacheSize][SHA256_LENGTH];
+size_t sVerifiedSignatureCount = 0;
+size_t sVerifiedSignatureNext = 0;
+
+enum class SignatureKind : uint8_t { RSAPKCS1 = 1, RSAPSS = 2, ECDSA = 3 };
+
+bool
+VerifiedSignatureKey(SignatureKind kind, DigestAlgorithm digestAlgorithm,
+                     Input data, Input signature, Input subjectPublicKeyInfo,
+                     /*out*/ uint8_t (&key)[SHA256_LENGTH])
+{
+  HASHContext* context = HASH_Create(HASH_AlgSHA256);
+  if (!context) {
+    return false;
+  }
+  HASH_Begin(context);
+  const uint8_t header[2] = { static_cast<uint8_t>(kind),
+                              static_cast<uint8_t>(digestAlgorithm) };
+  HASH_Update(context, header, sizeof(header));
+  const Input parts[3] = { data, signature, subjectPublicKeyInfo };
+  for (const Input& part : parts) {
+    uint32_t length = part.GetLength();
+    const uint8_t lengthBytes[4] = {
+      static_cast<uint8_t>(length >> 24), static_cast<uint8_t>(length >> 16),
+      static_cast<uint8_t>(length >> 8), static_cast<uint8_t>(length)
+    };
+    HASH_Update(context, lengthBytes, sizeof(lengthBytes));
+    HASH_Update(context, part.UnsafeGetData(), length);
+  }
+  unsigned int keyLength = 0;
+  HASH_End(context, key, &keyLength, SHA256_LENGTH);
+  HASH_Destroy(context);
+  return keyLength == SHA256_LENGTH;
+}
+
+bool
+IsVerifiedSignature(const uint8_t (&key)[SHA256_LENGTH])
+{
+  StaticMutexAutoLock lock(sVerifiedSignatureMutex);
+  for (size_t i = 0; i < sVerifiedSignatureCount; i++) {
+    if (memcmp(sVerifiedSignatures[i], key, SHA256_LENGTH) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void
+RememberVerifiedSignature(const uint8_t (&key)[SHA256_LENGTH])
+{
+  StaticMutexAutoLock lock(sVerifiedSignatureMutex);
+  memcpy(sVerifiedSignatures[sVerifiedSignatureNext], key, SHA256_LENGTH);
+  sVerifiedSignatureNext =
+    (sVerifiedSignatureNext + 1) % kVerifiedSignatureCacheSize;
+  if (sVerifiedSignatureCount < kVerifiedSignatureCacheSize) {
+    sVerifiedSignatureCount++;
+  }
+}
+
+template <typename Verify>
+Result
+VerifySignedDataRemembered(SignatureKind kind, Input data,
+                           DigestAlgorithm digestAlgorithm, Input signature,
+                           Input subjectPublicKeyInfo, Verify verify)
+{
+  uint8_t key[SHA256_LENGTH];
+  bool haveKey = VerifiedSignatureKey(kind, digestAlgorithm, data, signature,
+                                      subjectPublicKeyInfo, key);
+  if (haveKey && IsVerifiedSignature(key)) {
+    return Success;
+  }
+  Result rv = verify();
+  if (rv == Success && haveKey) {
+    RememberVerifiedSignature(key);
+  }
+  return rv;
+}
+
+} // anonymous namespace
+
 Result
 NSSCertDBTrustDomain::VerifyRSAPKCS1SignedData(
     Input data, DigestAlgorithm digestAlgorithm, Input signature,
     Input subjectPublicKeyInfo) {
-  return VerifyRSAPKCS1SignedDataNSS(data, digestAlgorithm, signature,
-                                     subjectPublicKeyInfo, mPinArg);
+  return VerifySignedDataRemembered(
+    SignatureKind::RSAPKCS1, data, digestAlgorithm, signature,
+    subjectPublicKeyInfo, [&]() {
+      return VerifyRSAPKCS1SignedDataNSS(data, digestAlgorithm, signature,
+                                         subjectPublicKeyInfo, mPinArg);
+    });
 }
 
 Result
 NSSCertDBTrustDomain::VerifyRSAPSSSignedData(
     Input data, DigestAlgorithm digestAlgorithm, Input signature,
     Input subjectPublicKeyInfo) {
-  return VerifyRSAPSSSignedDataNSS(data, digestAlgorithm, signature,
-                                   subjectPublicKeyInfo, mPinArg);
+  return VerifySignedDataRemembered(
+    SignatureKind::RSAPSS, data, digestAlgorithm, signature,
+    subjectPublicKeyInfo, [&]() {
+      return VerifyRSAPSSSignedDataNSS(data, digestAlgorithm, signature,
+                                       subjectPublicKeyInfo, mPinArg);
+    });
 }
 
 Result
@@ -947,8 +1050,12 @@ Result
 NSSCertDBTrustDomain::VerifyECDSASignedData(
     Input data, DigestAlgorithm digestAlgorithm, Input signature,
     Input subjectPublicKeyInfo) {
-  return VerifyECDSASignedDataNSS(data, digestAlgorithm, signature,
-                                  subjectPublicKeyInfo, mPinArg);
+  return VerifySignedDataRemembered(
+    SignatureKind::ECDSA, data, digestAlgorithm, signature,
+    subjectPublicKeyInfo, [&]() {
+      return VerifyECDSASignedDataNSS(data, digestAlgorithm, signature,
+                                      subjectPublicKeyInfo, mPinArg);
+    });
 }
 
 Result
