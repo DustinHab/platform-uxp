@@ -18,6 +18,7 @@
 #include "mozilla/Assertions.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/Compiler.h"
+#include "mozilla/Likely.h"
 #include "mozilla/TypeTraits.h"
 
 #include <stdint.h>
@@ -214,6 +215,36 @@ struct IntrinsicBase
   typedef AtomicOrderConstraints<Order> OrderedOp;
 };
 
+#if defined(__APPLE__) && defined(__ppc__) && !defined(__ppc64__)
+/*
+ * Mac OS X on 32-bit PowerPC publishes the CPU capabilities in the commpage
+ * (word at 0xffff8020); bit kUP (0x8000) is set on uniprocessor machines.
+ * A single CPU observes its own memory accesses in program order and threads
+ * only switch through the kernel, which synchronizes, so ordered atomics need
+ * no hardware barriers there, only a compiler barrier. On a G4 each sync or
+ * lwsync that std::atomic emits costs about 120 ns, and every reference count
+ * of a string buffer, atom or thread-safe object pays for one or two of them.
+ * The check is one load from the commpage; multiprocessor machines keep the
+ * usual code.
+ */
+#  define MOZ_ATOMICS_UNIPROCESSOR_CHECK
+
+static MOZ_ALWAYS_INLINE bool
+IsUniprocessor()
+{
+  return (*reinterpret_cast<volatile const uint32_t*>(0xffff8020) & 0x8000) != 0;
+}
+
+template<typename T, MemoryOrdering Order>
+struct UseUniprocessorPath
+{
+  // 64-bit atomics are library calls on 32-bit PowerPC; leave them alone.
+  static const bool value = Order != Relaxed && sizeof(T) <= 4;
+};
+
+#  define MOZ_ATOMIC_UP_BARRIER() std::atomic_signal_fence(std::memory_order_seq_cst)
+#endif
+
 template<typename T, MemoryOrdering Order>
 struct IntrinsicMemoryOps : public IntrinsicBase<T, Order>
 {
@@ -221,22 +252,56 @@ struct IntrinsicMemoryOps : public IntrinsicBase<T, Order>
 
   static T load(const typename Base::ValueType& aPtr)
   {
+#ifdef MOZ_ATOMICS_UNIPROCESSOR_CHECK
+    if (UseUniprocessorPath<T, Order>::value && MOZ_LIKELY(IsUniprocessor())) {
+      MOZ_ATOMIC_UP_BARRIER();
+      T val = aPtr.load(std::memory_order_relaxed);
+      MOZ_ATOMIC_UP_BARRIER();
+      return val;
+    }
+#endif
     return aPtr.load(Base::OrderedOp::LoadOrder);
   }
 
   static void store(typename Base::ValueType& aPtr, T aVal)
   {
+#ifdef MOZ_ATOMICS_UNIPROCESSOR_CHECK
+    if (UseUniprocessorPath<T, Order>::value && MOZ_LIKELY(IsUniprocessor())) {
+      MOZ_ATOMIC_UP_BARRIER();
+      aPtr.store(aVal, std::memory_order_relaxed);
+      MOZ_ATOMIC_UP_BARRIER();
+      return;
+    }
+#endif
     aPtr.store(aVal, Base::OrderedOp::StoreOrder);
   }
 
   static T exchange(typename Base::ValueType& aPtr, T aVal)
   {
+#ifdef MOZ_ATOMICS_UNIPROCESSOR_CHECK
+    if (UseUniprocessorPath<T, Order>::value && MOZ_LIKELY(IsUniprocessor())) {
+      MOZ_ATOMIC_UP_BARRIER();
+      T old = aPtr.exchange(aVal, std::memory_order_relaxed);
+      MOZ_ATOMIC_UP_BARRIER();
+      return old;
+    }
+#endif
     return aPtr.exchange(aVal, Base::OrderedOp::AtomicRMWOrder);
   }
 
   static bool compareExchange(typename Base::ValueType& aPtr,
                               T aOldVal, T aNewVal)
   {
+#ifdef MOZ_ATOMICS_UNIPROCESSOR_CHECK
+    if (UseUniprocessorPath<T, Order>::value && MOZ_LIKELY(IsUniprocessor())) {
+      MOZ_ATOMIC_UP_BARRIER();
+      bool ok = aPtr.compare_exchange_strong(aOldVal, aNewVal,
+                                             std::memory_order_relaxed,
+                                             std::memory_order_relaxed);
+      MOZ_ATOMIC_UP_BARRIER();
+      return ok;
+    }
+#endif
     return aPtr.compare_exchange_strong(aOldVal, aNewVal,
                                         Base::OrderedOp::AtomicRMWOrder,
                                         Base::OrderedOp::CompareExchangeFailureOrder);
@@ -250,11 +315,27 @@ struct IntrinsicAddSub : public IntrinsicBase<T, Order>
 
   static T add(typename Base::ValueType& aPtr, T aVal)
   {
+#ifdef MOZ_ATOMICS_UNIPROCESSOR_CHECK
+    if (UseUniprocessorPath<T, Order>::value && MOZ_LIKELY(IsUniprocessor())) {
+      MOZ_ATOMIC_UP_BARRIER();
+      T old = aPtr.fetch_add(aVal, std::memory_order_relaxed);
+      MOZ_ATOMIC_UP_BARRIER();
+      return old;
+    }
+#endif
     return aPtr.fetch_add(aVal, Base::OrderedOp::AtomicRMWOrder);
   }
 
   static T sub(typename Base::ValueType& aPtr, T aVal)
   {
+#ifdef MOZ_ATOMICS_UNIPROCESSOR_CHECK
+    if (UseUniprocessorPath<T, Order>::value && MOZ_LIKELY(IsUniprocessor())) {
+      MOZ_ATOMIC_UP_BARRIER();
+      T old = aPtr.fetch_sub(aVal, std::memory_order_relaxed);
+      MOZ_ATOMIC_UP_BARRIER();
+      return old;
+    }
+#endif
     return aPtr.fetch_sub(aVal, Base::OrderedOp::AtomicRMWOrder);
   }
 };
@@ -266,11 +347,27 @@ struct IntrinsicAddSub<T*, Order> : public IntrinsicBase<T*, Order>
 
   static T* add(typename Base::ValueType& aPtr, ptrdiff_t aVal)
   {
+#ifdef MOZ_ATOMICS_UNIPROCESSOR_CHECK
+    if (UseUniprocessorPath<T*, Order>::value && MOZ_LIKELY(IsUniprocessor())) {
+      MOZ_ATOMIC_UP_BARRIER();
+      T* old = aPtr.fetch_add(aVal, std::memory_order_relaxed);
+      MOZ_ATOMIC_UP_BARRIER();
+      return old;
+    }
+#endif
     return aPtr.fetch_add(aVal, Base::OrderedOp::AtomicRMWOrder);
   }
 
   static T* sub(typename Base::ValueType& aPtr, ptrdiff_t aVal)
   {
+#ifdef MOZ_ATOMICS_UNIPROCESSOR_CHECK
+    if (UseUniprocessorPath<T*, Order>::value && MOZ_LIKELY(IsUniprocessor())) {
+      MOZ_ATOMIC_UP_BARRIER();
+      T* old = aPtr.fetch_sub(aVal, std::memory_order_relaxed);
+      MOZ_ATOMIC_UP_BARRIER();
+      return old;
+    }
+#endif
     return aPtr.fetch_sub(aVal, Base::OrderedOp::AtomicRMWOrder);
   }
 };
@@ -299,16 +396,40 @@ struct AtomicIntrinsics : public IntrinsicMemoryOps<T, Order>,
 
   static T or_(typename Base::ValueType& aPtr, T aVal)
   {
+#ifdef MOZ_ATOMICS_UNIPROCESSOR_CHECK
+    if (UseUniprocessorPath<T, Order>::value && MOZ_LIKELY(IsUniprocessor())) {
+      MOZ_ATOMIC_UP_BARRIER();
+      T old = aPtr.fetch_or(aVal, std::memory_order_relaxed);
+      MOZ_ATOMIC_UP_BARRIER();
+      return old;
+    }
+#endif
     return aPtr.fetch_or(aVal, Base::OrderedOp::AtomicRMWOrder);
   }
 
   static T xor_(typename Base::ValueType& aPtr, T aVal)
   {
+#ifdef MOZ_ATOMICS_UNIPROCESSOR_CHECK
+    if (UseUniprocessorPath<T, Order>::value && MOZ_LIKELY(IsUniprocessor())) {
+      MOZ_ATOMIC_UP_BARRIER();
+      T old = aPtr.fetch_xor(aVal, std::memory_order_relaxed);
+      MOZ_ATOMIC_UP_BARRIER();
+      return old;
+    }
+#endif
     return aPtr.fetch_xor(aVal, Base::OrderedOp::AtomicRMWOrder);
   }
 
   static T and_(typename Base::ValueType& aPtr, T aVal)
   {
+#ifdef MOZ_ATOMICS_UNIPROCESSOR_CHECK
+    if (UseUniprocessorPath<T, Order>::value && MOZ_LIKELY(IsUniprocessor())) {
+      MOZ_ATOMIC_UP_BARRIER();
+      T old = aPtr.fetch_and(aVal, std::memory_order_relaxed);
+      MOZ_ATOMIC_UP_BARRIER();
+      return old;
+    }
+#endif
     return aPtr.fetch_and(aVal, Base::OrderedOp::AtomicRMWOrder);
   }
 };
