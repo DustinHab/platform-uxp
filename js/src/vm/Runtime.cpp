@@ -49,6 +49,7 @@
 #include "js/MemoryMetrics.h"
 #include "js/SliceBudget.h"
 #include "vm/Debugger.h"
+#include "vm/Time.h"
 #include "wasm/WasmSignalHandlers.h"
 
 #include "jscntxtinlines.h"
@@ -145,6 +146,9 @@ JSRuntime::JSRuntime(JSRuntime* parentRuntime)
     updateChildRuntimeCount(parentRuntime),
 #endif
     interrupt_(false),
+    regexpInterruptDeadline_(0),
+    regexpInterruptDeferred_(false),
+    regexpInterruptDeferrable_(false),
     handlingSegFault(false),
     handlingJitInterrupt_(false),
     interruptCallbackDisabled(false),
@@ -731,6 +735,37 @@ JSRuntime::requestInterrupt(InterruptMode mode)
         fx.unlock();
         InterruptRunningJitCode(this);
     }
+}
+
+// How long native regexp code may hold back a pending interrupt. Long enough
+// for big matches on slow machines to finish in native code instead of
+// starting over in the bytecode interpreter, short enough that the slow script
+// dialog and GC requests are not noticeably delayed. Workers (runtimes with a
+// parent) get more: they have no slow script dialog, their periodic GC timer
+// interrupts them every second or two, and a long match there does not block
+// the user interface; termination and freezing wait for the match at most
+// this long.
+static const int64_t RegExpInterruptDeferralUsec = 2 * PRMJ_USEC_PER_SEC;
+static const int64_t RegExpInterruptDeferralWorkerUsec = 15 * PRMJ_USEC_PER_SEC;
+
+bool
+JSRuntime::deferInterruptForRegExp()
+{
+    if (!regexpInterruptDeferrable_)
+        return false;
+
+    int64_t now = PRMJ_Now();
+    if (!regexpInterruptDeadline_) {
+        regexpInterruptDeadline_ = now + (parentRuntime ? RegExpInterruptDeferralWorkerUsec
+                                                        : RegExpInterruptDeferralUsec);
+    } else if (now >= regexpInterruptDeadline_) {
+        return false;
+    }
+
+    // endNativeRegExp raises the interrupt again once the match is done.
+    regexpInterruptDeferred_ = true;
+    interrupt_ = false;
+    return true;
 }
 
 bool

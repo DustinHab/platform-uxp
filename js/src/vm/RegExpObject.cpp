@@ -957,8 +957,15 @@ js::StringHasRegExpMetaChars(JSLinearString* str)
 static const size_t RegExpTierUpInputLength = 1000;
 
 // How often an interrupted native regexp is restarted in native code before
-// falling back to the bytecode interpreter.
+// falling back to the bytecode interpreter. Where native code can hold back
+// interrupts for a while (JSRuntime::deferInterruptForRegExp), a match that is
+// interrupted anyway is very long or never ends; the interpreter handles
+// interrupts without starting over, so give up on native code sooner there.
+#ifdef JS_CODEGEN_PPC_OSX
+static const int RegExpMaxNativeRetries = 1;
+#else
 static const int RegExpMaxNativeRetries = 8;
+#endif
 
 RegExpShared::RegExpShared(JSAtom* source, RegExpFlag flags)
   : source(source), flags(flags), canStringMatch(false), parenCount(0),
@@ -1265,6 +1272,9 @@ RegExpShared::execute(JSContext* cx, MutableHandleRegExpShared re, HandleLinearS
         {
             AutoTraceLog logJIT(logger, TraceLogger_IrregexpExecute);
             AutoCheckCannotGC nogc;
+            // The native code may hold back a pending interrupt until it
+            // returns (see JSRuntime::deferInterruptForRegExp).
+            cx->runtime()->beginNativeRegExp();
             if (input->hasLatin1Chars()) {
                 const Latin1Char* chars = input->latin1Chars(nogc);
                 result = irregexp::ExecuteCode(cx, code, chars, start, length, matches, endIndex);
@@ -1272,6 +1282,7 @@ RegExpShared::execute(JSContext* cx, MutableHandleRegExpShared re, HandleLinearS
                 const char16_t* chars = input->twoByteChars(nogc);
                 result = irregexp::ExecuteCode(cx, code, chars, start, length, matches, endIndex);
             }
+            cx->runtime()->endNativeRegExp();
         }
 
         if (result == RegExpRunStatus_Error) {

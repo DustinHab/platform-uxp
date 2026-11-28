@@ -103,6 +103,14 @@ NativeRegExpMacroAssembler::NativeRegExpMacroAssembler(LifoAlloc* alloc, JSRunti
 # define PPC_B(l) BufferOffset bo_##l = masm._b(0)
 # define PPC_BC(l, x, y, z) BufferOffset bo_##l = masm._bc(0, masm.ma_cmp(x, y, Assembler::z))
 # define PPC_BB(l) masm.bindSS(bo_##l)
+
+// Called from native regexp code when an interrupt is pending: true if the
+// match may go on (the interrupt is raised again when it returns).
+static bool
+DeferRegExpInterrupt(JSRuntime* rt)
+{
+    return rt->deferInterruptForRegExp();
+}
 #endif
 
 // The signature of the code which this generates is:
@@ -456,6 +464,55 @@ NativeRegExpMacroAssembler::GenerateCode(JSContext* cx, bool match_only)
         Backtrack();
     }
 
+#ifdef JS_CODEGEN_PPC_OSX
+    // Reached from Backtrack when an interrupt is pending. Leaving here means
+    // the whole match starts over, natively or in the much slower bytecode
+    // interpreter, and on slow machines long matches are interrupted again
+    // and again. So ask the runtime whether the interrupt may wait until the
+    // match is done; if so, continue with the backtrack. Same call sequence
+    // as for GrowBacktrackStack below.
+    if (interrupt_label_.used()) {
+        masm.bind(&interrupt_label_);
+
+        Label give_up;
+
+        masm.x_mflr(r0);
+        masm.push5(r3, r4, r5, r6, r7);
+        masm.push4(r8, r9, r10, r0);
+
+        masm.x_li32(r0, (uint32_t)DeferRegExpInterrupt);
+        masm.x_mtctr(r0);
+
+        masm.x_mr(addressTempRegister, stackPointerRegister);
+        masm.andi_rc(r0, stackPointerRegister, 0x04);
+        masm.subf(stackPointerRegister, r0, stackPointerRegister);
+        masm.andi_rc(r0, stackPointerRegister, 0x08);
+        masm.addi(r0, r0, 512);
+        masm.subf(stackPointerRegister, r0, stackPointerRegister);
+        masm.stw(addressTempRegister, stackPointerRegister, 0);
+
+        masm.x_li32(r3, (uint32_t)runtime);
+        masm.bctr(Assembler::LinkB);
+
+        masm.lwz(stackPointerRegister, stackPointerRegister, 0);
+        masm.cmpwi(r3, 0);
+        masm.pop4(r0, r10, r9, r8);
+        masm.pop5(r7, r6, r5, r4, r3);
+        masm.x_mtlr(r0);
+        masm.bc(Assembler::Equal, &give_up);
+
+        // Pop code location from backtrack stack and jump to location.
+        masm.lwz(temp0, backtrack_stack_pointer, -int32_t(sizeof(void*)));
+        masm.x_mtctr(temp0);
+        masm.subPtr(Imm32(sizeof(void*)), backtrack_stack_pointer);
+        masm.bctr();
+
+        masm.bind(&give_up);
+        masm.movePtr(ImmWord(RegExpRunStatus_Error), temp0);
+        masm.jump(&exit_label_);
+    }
+#endif
+
     // Backtrack stack overflow code.
     if (stack_overflow_label_.used()) {
         // Reached if the backtrack-stack limit has been hit. temp2 holds the
@@ -621,12 +678,12 @@ NativeRegExpMacroAssembler::Backtrack()
     PopBacktrack(temp0);
     masm.jump(temp0);
 #else
+    // A pending interrupt is handled out of line (interrupt_label_), where it
+    // may be held back while the match finishes.
     masm.x_li32(addressTempRegister, (uint32_t)runtime->addressOfInterruptUint32());
     masm.lwz(tempRegister, addressTempRegister, 0);
-    PPC_BC(noInterrupt, tempRegister, Imm32(0), Equal);
-    masm.movePtr(ImmWord(RegExpRunStatus_Error), temp0);
-    masm.jump(&exit_label_);
-    PPC_BB(noInterrupt);
+    masm.cmpwi(tempRegister, 0);
+    masm.bc(Assembler::NotEqual, &interrupt_label_);
 
     // Load the target before popping. This is the TFF fast path, with the
     // PPC970 mtctr/bctr spacing kept in sync with MacroAssemblerPPC::branch.

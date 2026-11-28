@@ -184,6 +184,7 @@ class MOZ_STACK_CLASS NativeRegExpMacroAssembler final : public RegExpMacroAssem
     jit::Label exit_label_;
     jit::Label stack_overflow_label_;
     jit::Label exit_with_exception_label_;
+    jit::Label interrupt_label_;
 
     // Set of registers which are used by the code generator, and as such which
     // are saved.

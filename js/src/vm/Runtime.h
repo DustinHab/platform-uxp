@@ -582,7 +582,34 @@ struct JSRuntime : public JS::shadow::Runtime,
 #endif
 
     mozilla::Atomic<uint32_t, mozilla::Relaxed> interrupt_;
+
+    // Native regexp code polls interrupt_ on every backtrack. Where it can call
+    // deferInterruptForRegExp, it holds a pending interrupt back for a short
+    // while and keeps matching; otherwise the match is abandoned and has to
+    // start over. Deferring is only allowed between beginNativeRegExp and
+    // endNativeRegExp, which raises the interrupt again; regexp code called
+    // directly from JIT code gives up as before and retries through
+    // RegExpShared::execute. These are only touched by the thread that owns
+    // the runtime.
+    int64_t regexpInterruptDeadline_;
+    bool regexpInterruptDeferred_;
+    bool regexpInterruptDeferrable_;
+
   public:
+    void beginNativeRegExp() {
+        regexpInterruptDeadline_ = 0;
+        regexpInterruptDeferred_ = false;
+        regexpInterruptDeferrable_ = true;
+    }
+    bool deferInterruptForRegExp();
+    void endNativeRegExp() {
+        regexpInterruptDeferrable_ = false;
+        if (regexpInterruptDeferred_) {
+            regexpInterruptDeferred_ = false;
+            interrupt_ = true;
+        }
+    }
+
     enum InterruptMode {
         RequestInterruptUrgent,
         RequestInterruptCanWait
