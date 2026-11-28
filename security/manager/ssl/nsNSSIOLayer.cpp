@@ -2381,7 +2381,16 @@ nsSSLIOLayerSetOptions(PRFileDesc* fd, bool forSTARTTLS,
   }
   // This ensures that we send key shares for X25519 and P-256 in TLS 1.3, so
   // that servers are less likely to use HelloRetryRequest.
-  if (SECSuccess != SSL_SendAdditionalKeyShares(fd, 1)) {
+  // On PowerPC every key share is a scalar multiplication that costs several
+  // milliseconds per connection, and nearly all servers pick X25519 anyway, so
+  // send only that one (as Chrome does); the rare server without X25519 answers
+  // with a HelloRetryRequest and costs one extra round trip.
+#if defined(__ppc__) || defined(__powerpc__)
+  const unsigned int additionalKeyShares = 0;
+#else
+  const unsigned int additionalKeyShares = 1;
+#endif
+  if (SECSuccess != SSL_SendAdditionalKeyShares(fd, additionalKeyShares)) {
     return NS_ERROR_FAILURE;
   }
 
