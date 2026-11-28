@@ -20,6 +20,7 @@
 #include "jsapi.h"
 #include "jsfriendapi.h"
 #include "js/SourceBufferHolder.h"
+#include "js/Transcoding.h"
 #include "nsJSPrincipals.h"
 #include "xpcprivate.h" // For xpc::OptionsBase
 #include "jswrapper.h"
@@ -31,7 +32,14 @@
 #include "mozilla/scache/StartupCache.h"
 #include "mozilla/scache/StartupCacheUtils.h"
 #include "mozilla/Unused.h"
+#include "mozilla/ClearOnShutdown.h"
+#include "mozilla/Services.h"
+#include "mozilla/StaticPtr.h"
+#include "nsAutoPtr.h"
+#include "nsClassHashtable.h"
 #include "nsContentUtils.h"
+#include "nsIObserver.h"
+#include "nsIObserverService.h"
 #include "nsStringGlue.h"
 #include "nsCycleCollectionParticipant.h"
 
@@ -40,6 +48,70 @@ using namespace JS;
 using namespace xpc;
 using namespace mozilla;
 using namespace mozilla::dom;
+
+namespace {
+
+// Compiled scripts for loads into sandboxes with content principals. The
+// startup cache only serves the system principal, so such scripts (an ad
+// blocker's content scripts, injected into every document) were compiled again
+// on every load. The compiled form is encoded before the first execution and
+// decoded into each new sandbox. Cleared when add-ons change.
+class ContentScriptCache final : public nsIObserver
+{
+public:
+    NS_DECL_ISUPPORTS
+
+    NS_IMETHOD Observe(nsISupports*, const char*, const char16_t*) override
+    {
+        mScripts.Clear();
+        mBytes = 0;
+        return NS_OK;
+    }
+
+    static JS::TranscodeBuffer* Get(const nsACString& aKey)
+    {
+        return Instance()->mScripts.Get(aKey);
+    }
+
+    static void Put(const nsACString& aKey, nsAutoPtr<JS::TranscodeBuffer>& aBuffer)
+    {
+        ContentScriptCache* cache = Instance();
+        size_t length = aBuffer->length();
+        if (cache->mBytes + length > kMaxBytes)
+            return;
+        cache->mBytes += length;
+        cache->mScripts.Put(aKey, aBuffer.forget());
+    }
+
+private:
+    static const size_t kMaxBytes = 8 * 1024 * 1024;
+    static StaticRefPtr<ContentScriptCache> sInstance;
+
+    ~ContentScriptCache() {}
+
+    static ContentScriptCache* Instance()
+    {
+        if (!sInstance) {
+            sInstance = new ContentScriptCache();
+            ClearOnShutdown(&sInstance);
+            nsCOMPtr<nsIObserverService> obs = services::GetObserverService();
+            if (obs) {
+                obs->AddObserver(sInstance, "startupcache-invalidate", false);
+                obs->AddObserver(sInstance, "chrome-flush-caches", false);
+            }
+        }
+        return sInstance;
+    }
+
+    nsClassHashtable<nsCStringHashKey, JS::TranscodeBuffer> mScripts;
+    size_t mBytes = 0;
+};
+
+StaticRefPtr<ContentScriptCache> ContentScriptCache::sInstance;
+
+NS_IMPL_ISUPPORTS(ContentScriptCache, nsIObserver)
+
+} // anonymous namespace
 
 class MOZ_STACK_CLASS LoadSubScriptOptions : public OptionsBase {
 public:
@@ -680,6 +752,20 @@ mozJSSubScriptLoader::DoLoadSubScriptWithOptions(const nsAString& url,
         }
     }
 
+    // Chrome scripts loaded as global scripts into a sandbox with another
+    // principal: use the compiled form from an earlier load (ContentScriptCache).
+    bool contentCache = !cache && !options.ignoreCache && !options.async &&
+                        !reusingGlobal && JS_IsGlobalObject(targetObj) &&
+                        options.charset.IsVoid() && scheme.EqualsLiteral("chrome");
+    if (contentCache && !script) {
+        if (JS::TranscodeBuffer* buffer = ContentScriptCache::Get(cachePath)) {
+            if (JS::DecodeScript(cx, *buffer, &script) != JS::TranscodeResult_Ok) {
+                JS_ClearPendingException(cx);
+                script = nullptr;
+            }
+        }
+    }
+
     // If we are doing an async load, trigger it and bail out.
     if (!script && options.async) {
         return ReadScriptAsync(uri, targetObj, options.charset, serv,
@@ -692,6 +778,16 @@ mozJSSubScriptLoader::DoLoadSubScriptWithOptions(const nsAString& url,
                         principal, reusingGlobal, &script, &function))
         {
             return NS_OK;
+        }
+        // Encode before the first execution: a run-once script cannot be
+        // serialized once it has run.
+        if (contentCache && script) {
+            nsAutoPtr<JS::TranscodeBuffer> buffer(new JS::TranscodeBuffer());
+            if (JS::EncodeScript(cx, *buffer, script) == JS::TranscodeResult_Ok) {
+                ContentScriptCache::Put(cachePath, buffer);
+            } else {
+                JS_ClearPendingException(cx);
+            }
         }
     } else {
         cache = nullptr;
