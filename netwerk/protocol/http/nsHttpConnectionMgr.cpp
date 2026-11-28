@@ -682,8 +682,14 @@ nsHttpConnectionMgr::ReportSpdyConnection(nsHttpConnection *conn,
     if (!ent)
         return;
 
-    if (!usingSpdy)
+    if (!usingSpdy) {
+#if defined(__ppc__) || defined(__powerpc__)
+        // RestrictConnections() held further connections back while this
+        // handshake ran; the host speaks HTTP/1, so let them open now.
+        ProcessPendingQ(ent->mConnInfo);
+#endif
         return;
+    }
 
     ent->mUsingSpdy = true;
     mNumSpdyActiveConns++;
@@ -1122,9 +1128,20 @@ nsHttpConnectionMgr::RestrictConnections(nsConnectionEntry *ent)
     // don't create any new ssl connections until the result of the
     // negotiation is known.
 
+#if defined(__ppc__) || defined(__powerpc__)
+    // On PowerPC every extra TLS handshake costs a key exchange and a
+    // certificate chain check of tens of milliseconds. Nearly every TLS
+    // server speaks HTTP/2, so also wait for the first handshake to a host
+    // that is not yet known to use SPDY in this session. A host that
+    // answers with HTTP/1 lifts the restriction (see the loop below and
+    // ReportSpdyConnection).
+    bool likelySpdy = true;
+#else
+    bool likelySpdy = ent->mUsingSpdy;
+#endif
     bool doRestrict =
         ent->mConnInfo->FirstHopSSL() && gHttpHandler->IsSpdyEnabled() &&
-        ent->mUsingSpdy && (ent->mHalfOpens.Length() || ent->mActiveConns.Length());
+        likelySpdy && (ent->mHalfOpens.Length() || ent->mActiveConns.Length());
 
     // If there are no restrictions, we are done
     if (!doRestrict)
@@ -1139,7 +1156,7 @@ nsHttpConnectionMgr::RestrictConnections(nsConnectionEntry *ent)
     // There is a concern that a host is using a mix of HTTP/1 and SPDY.
     // In that case we don't want to restrict connections just because
     // there is a single active HTTP/1 session in use.
-    if (ent->mUsingSpdy && ent->mActiveConns.Length()) {
+    if (likelySpdy && ent->mActiveConns.Length()) {
         bool confirmedRestrict = false;
         for (uint32_t index = 0; index < ent->mActiveConns.Length(); ++index) {
             nsHttpConnection *conn = ent->mActiveConns[index];
