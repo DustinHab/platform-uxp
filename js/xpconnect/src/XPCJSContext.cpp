@@ -27,6 +27,11 @@
 #include "amIAddonManager.h"
 #include "nsPIDOMWindow.h"
 #include "nsPrintfCString.h"
+#include "jsfriendapi.h"
+#include "prinrval.h"
+#include "prthread.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include "mozilla/Preferences.h"
 #include "mozilla/Services.h"
 #include "mozilla/dom/ScriptSettings.h"
@@ -1236,10 +1241,59 @@ XPCJSContext::ActivityCallback(void* arg, bool active)
     self->mWatchdogManager->RecordContextActivity(active);
 }
 
+// Diagnostics: with MOZ_JS_SAMPLE=<file>, a helper thread asks for an interrupt
+// every 10 ms and the interrupt callback appends the JS stack of the main thread
+// (js::DumpBacktrace: frame kind, file:line), each sample ended by "--". Requests
+// that are only served later (no JS running meanwhile) are dropped, so samples
+// show where JS time goes.
+static FILE* sJSSampleFile = nullptr;
+static mozilla::Atomic<bool> sJSSampleWanted(false);
+static mozilla::Atomic<uint32_t> sJSSampleRequested(0);
+
+static void
+JSSamplerMain(void* arg)
+{
+    PR_SetCurrentThreadName("JS Sampler");
+    JSContext* cx = static_cast<JSContext*>(arg);
+    for (;;) {
+        PR_Sleep(PR_MillisecondsToInterval(10));
+        sJSSampleRequested = PR_IntervalNow();
+        sJSSampleWanted = true;
+        JS_RequestInterruptCallback(cx);
+    }
+}
+
+static void
+StartJSSampler(JSContext* cx)
+{
+    const char* path = getenv("MOZ_JS_SAMPLE");
+    if (!path || !*path)
+        return;
+    sJSSampleFile = fopen(path, "w");
+    if (!sJSSampleFile)
+        return;
+    PR_CreateThread(PR_USER_THREAD, JSSamplerMain, cx, PR_PRIORITY_NORMAL,
+                    PR_GLOBAL_THREAD, PR_UNJOINABLE_THREAD, 0);
+}
+
+static void
+MaybeTakeJSSample(JSContext* cx)
+{
+    if (!sJSSampleFile || !sJSSampleWanted.exchange(false))
+        return;
+    uint32_t age = PR_IntervalToMilliseconds(PR_IntervalNow() - sJSSampleRequested);
+    if (age > 15)
+        return;
+    js::DumpBacktrace(cx, sJSSampleFile);
+    fputs("--\n", sJSSampleFile);
+}
+
 // static
 bool
 XPCJSContext::InterruptCallback(JSContext* cx)
 {
+    MaybeTakeJSSample(cx);
+
     XPCJSContext* self = XPCJSContext::Get();
 
     // Normally we record mSlowScriptCheckpoint when we start to process an
@@ -3340,6 +3394,7 @@ XPCJSContext::Initialize()
     js::SetPreserveWrapperCallback(cx, PreserveWrapper);
     js::SetActivityCallback(cx, ActivityCallback, this);
     JS_AddInterruptCallback(cx, InterruptCallback);
+    StartJSSampler(cx);
     js::SetWindowProxyClass(cx, &OuterWindowProxyClass);
 
     // The JS engine needs to keep the source code around in order to implement
