@@ -177,6 +177,10 @@
 #include "nsTransitionManager.h"
 #include "ChildIterator.h"
 #include "mozilla/RestyleManager.h"
+#include "mozilla/CSSStyleSheet.h"
+#include "mozilla/css/GroupRule.h"
+#include "mozilla/css/StyleRule.h"
+#include "nsCSSPseudoElements.h"
 #include "nsIDOMHTMLElement.h"
 #include "nsIDragSession.h"
 #include "nsIFrameInlines.h"
@@ -2425,7 +2429,7 @@ PresShell::EndUpdate(nsIDocument *aDocument, nsUpdateType aUpdateType)
   if (aUpdateType & UPDATE_STYLE) {
     mStyleSet->EndUpdate();
     if (mStylesHaveChanged || !mChangedScopeStyleRoots.IsEmpty())
-      RestyleForCSSRuleChanges();
+      RestyleForCSSRuleChanges(true);
   }
 
   mFrameConstructor->EndUpdate();
@@ -4391,17 +4395,106 @@ PresShell::ReconstructFrames()
   mFrameConstructor->EndUpdate();
 }
 
+// The selectors whose subject an element has to match for one of the
+// style rules in aRules to apply to it (or to one of its pseudo-elements).
+// Returns false if aRules contain anything whose effect is not limited to
+// the elements its selectors match, or too many selectors to be cheaper
+// than restyling everything.
+static bool
+CollectSubjectSelectors(css::Rule* aRule, nsTArray<nsCSSSelector*>& aSelectors)
+{
+  static const size_t kMaxSelectors = 400;
+  switch (aRule->GetType()) {
+    case css::Rule::CHARSET_RULE:
+    case css::Rule::NAMESPACE_RULE:
+    case css::Rule::PAGE_RULE:
+      return true;
+    case css::Rule::MEDIA_RULE:
+    case css::Rule::SUPPORTS_RULE:
+    case css::Rule::DOCUMENT_RULE: {
+      // Including the rules of conditions that do not hold only restyles a
+      // few more elements than needed.
+      css::GroupRule* group = static_cast<css::GroupRule*>(aRule);
+      for (int32_t i = 0, n = group->StyleRuleCount(); i < n; i++) {
+        if (!CollectSubjectSelectors(group->GetStyleRuleAt(i), aSelectors)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case css::Rule::STYLE_RULE: {
+      css::StyleRule* rule = static_cast<css::StyleRule*>(aRule);
+      for (nsCSSSelectorList* list = rule->Selector(); list;
+           list = list->mNext) {
+        nsCSSSelector* subject = list->mSelectors;
+        if (subject && subject->IsPseudoElement()) {
+          // Restyling the element re-resolves these; other pseudo-elements
+          // (element-backed ones like ::placeholder, ::selection, ...) are
+          // left to a full restyle.
+          CSSPseudoElementType pseudo = subject->PseudoType();
+          if (pseudo != CSSPseudoElementType::before &&
+              pseudo != CSSPseudoElementType::after &&
+              pseudo != CSSPseudoElementType::firstLetter &&
+              pseudo != CSSPseudoElementType::firstLine) {
+            return false;
+          }
+          subject = subject->mNext;
+        }
+        if (!subject || !subject->IsRestrictedSelector() ||
+            subject->IsPseudoElement()) {
+          return false;
+        }
+        aSelectors.AppendElement(subject);
+        if (aSelectors.Length() > kMaxSelectors) {
+          return false;
+        }
+      }
+      return true;
+    }
+    default:
+      // @import, @font-face, @keyframes, @counter-style, @layer, ...
+      return false;
+  }
+}
+
+static bool
+CollectSubjectSelectors(StyleSheet* aSheet, nsTArray<nsCSSSelector*>& aSelectors)
+{
+  CSSStyleSheet* sheet = aSheet->AsConcrete();
+  if (sheet->GetScopeElement() || !sheet->IsComplete()) {
+    return false;
+  }
+  for (int32_t i = 0, n = sheet->StyleRuleCount(); i < n; i++) {
+    if (!CollectSubjectSelectors(sheet->GetStyleRuleAt(i), aSelectors)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void
-nsIPresShell::RestyleForCSSRuleChanges()
+nsIPresShell::RestyleForCSSRuleChanges(bool aOnlyRecordedChanges)
 {
   AutoTArray<RefPtr<mozilla::dom::Element>,1> scopeRoots;
   mChangedScopeStyleRoots.SwapElements(scopeRoots);
+  bool hadScopeRoots = !scopeRoots.IsEmpty();
 
   if (mStylesHaveChanged) {
     // If we need to restyle everything, no need to restyle individual
     // scoped style roots.
     scopeRoots.Clear();
   }
+
+  // Style sheets that only became applicable (most often a <style> or
+  // <link> in the body of a page that is still loading) can only change the
+  // style of elements their rules match; inherited changes reach the
+  // descendants of those from there.
+  nsTArray<RefPtr<StyleSheet>> addedSheets;
+  addedSheets.SwapElements(mAddedStyleSheets);
+  bool onlyAddedSheets = aOnlyRecordedChanges && mStylesHaveChanged &&
+                         !mStyleChangesBeyondAddedSheets && !hadScopeRoots &&
+                         !addedSheets.IsEmpty();
+  mStyleChangesBeyondAddedSheets = false;
 
   mStylesHaveChanged = false;
 
@@ -4431,9 +4524,24 @@ nsIPresShell::RestyleForCSSRuleChanges()
   if (scopeRoots.IsEmpty()) {
     // If scopeRoots is empty, we know that mStylesHaveChanged was true at
     // the beginning of this function, and that we need to restyle the whole
-    // document.
-    restyleManager->PostRestyleEvent(root, eRestyle_Subtree,
-                                     nsChangeHint(0));
+    // document, or the elements the added sheets' rules match.
+    RestyleHintData data;
+    bool targeted = onlyAddedSheets &&
+                    mSheetsForTargetedRestyles.Length() +
+                      addedSheets.Length() <= 256;
+    for (size_t i = 0; targeted && i < addedSheets.Length(); i++) {
+      targeted = CollectSubjectSelectors(addedSheets[i],
+                                         data.mSelectorsForDescendants);
+    }
+    if (targeted && !data.mSelectorsForDescendants.IsEmpty()) {
+      // The pending restyle points to the selectors of these sheets.
+      mSheetsForTargetedRestyles.AppendElements(addedSheets);
+      restyleManager->PostRestyleEvent(root, eRestyle_SomeDescendants,
+                                       nsChangeHint(0), &data);
+    } else if (!targeted) {
+      restyleManager->PostRestyleEvent(root, eRestyle_Subtree,
+                                       nsChangeHint(0));
+    }
   } else {
     for (Element* scopeRoot : scopeRoots) {
       restyleManager->PostRestyleEvent(scopeRoot, eRestyle_Subtree,
@@ -4443,10 +4551,23 @@ nsIPresShell::RestyleForCSSRuleChanges()
 }
 
 void
-PresShell::RecordStyleSheetChange(StyleSheet* aStyleSheet)
+PresShell::RecordStyleSheetChange(StyleSheet* aStyleSheet,
+                                  bool aBecameApplicable)
 {
   // too bad we can't check that the update is UPDATE_STYLE
   NS_ASSERTION(mUpdateCount != 0, "must be in an update");
+
+  // A document sheet that became applicable can be handled by restyling the
+  // elements its rules match (see RestyleForCSSRuleChanges); anything else
+  // restyles the whole document.
+  if (aBecameApplicable && !aStyleSheet->AsConcrete()->GetScopeElement()) {
+    if (!mStyleChangesBeyondAddedSheets) {
+      mAddedStyleSheets.AppendElement(aStyleSheet);
+    }
+  } else if (!aStyleSheet->AsConcrete()->GetScopeElement()) {
+    mStyleChangesBeyondAddedSheets = true;
+    mAddedStyleSheets.Clear();
+  }
 
   if (mStylesHaveChanged)
     return;
@@ -4468,7 +4589,7 @@ PresShell::StyleSheetAdded(StyleSheet* aStyleSheet,
   NS_PRECONDITION(aStyleSheet, "Must have a style sheet!");
 
   if (aStyleSheet->IsApplicable() && aStyleSheet->HasRules()) {
-    RecordStyleSheetChange(aStyleSheet);
+    RecordStyleSheetChange(aStyleSheet, aDocumentSheet);
   }
 }
 
@@ -4480,7 +4601,7 @@ PresShell::StyleSheetRemoved(StyleSheet* aStyleSheet,
   NS_PRECONDITION(aStyleSheet, "Must have a style sheet!");
 
   if (aStyleSheet->IsApplicable() && aStyleSheet->HasRules()) {
-    RecordStyleSheetChange(aStyleSheet);
+    RecordStyleSheetChange(aStyleSheet, false);
   }
 }
 
@@ -4488,26 +4609,26 @@ void
 PresShell::StyleSheetApplicableStateChanged(StyleSheet* aStyleSheet)
 {
   if (aStyleSheet->HasRules()) {
-    RecordStyleSheetChange(aStyleSheet);
+    RecordStyleSheetChange(aStyleSheet, aStyleSheet->IsApplicable());
   }
 }
 
 void
 PresShell::StyleRuleChanged(StyleSheet* aStyleSheet)
 {
-  RecordStyleSheetChange(aStyleSheet);
+  RecordStyleSheetChange(aStyleSheet, false);
 }
 
 void
 PresShell::StyleRuleAdded(StyleSheet* aStyleSheet)
 {
-  RecordStyleSheetChange(aStyleSheet);
+  RecordStyleSheetChange(aStyleSheet, false);
 }
 
 void
 PresShell::StyleRuleRemoved(StyleSheet* aStyleSheet)
 {
-  RecordStyleSheetChange(aStyleSheet);
+  RecordStyleSheetChange(aStyleSheet, false);
 }
 
 nsresult

@@ -537,7 +537,10 @@ protected:
   void ShowEventTargetDebug();
 #endif
 
-  void RecordStyleSheetChange(mozilla::StyleSheet* aStyleSheet);
+  // aBecameApplicable: a document sheet was added or enabled (as opposed to
+  // removed, disabled or changed).
+  void RecordStyleSheetChange(mozilla::StyleSheet* aStyleSheet,
+                              bool aBecameApplicable);
 
   void RemovePreferenceStyles();
 

@@ -351,7 +351,10 @@ public:
    * is calling AddOverrideStyleSheet/RemoveOverrideStyleSheet, and I think
    * those should just handle reconstructing style data...
    */
-  void RestyleForCSSRuleChanges();
+  // aOnlyRecordedChanges: called for the style sheet changes recorded since
+  // the last call (from EndUpdate), so that sheets that only became
+  // applicable may restyle just the elements their rules can apply to.
+  void RestyleForCSSRuleChanges(bool aOnlyRecordedChanges = false);
 
   /**
    * Update the style set somehow to take into account changed prefs which
@@ -1802,6 +1805,16 @@ protected:
   // the whole document to be restyled (i.e., mStylesHaveChanged is already
   // true), then we don't bother adding the scope root here.
   AutoTArray<RefPtr<mozilla::dom::Element>,1> mChangedScopeStyleRoots;
+
+  // Style sheets that became applicable since the last
+  // RestyleForCSSRuleChanges, if those are the only style changes since then
+  // (mStyleChangesBeyondAddedSheets is false). Then only the elements their
+  // rules can apply to need to be restyled instead of the whole document.
+  nsTArray<RefPtr<mozilla::StyleSheet>> mAddedStyleSheets;
+  bool mStyleChangesBeyondAddedSheets;
+  // Sheets whose selectors were handed to pending restyles: kept alive, as
+  // the restyle data points to their selectors.
+  nsTArray<RefPtr<mozilla::StyleSheet>> mSheetsForTargetedRestyles;
 
   static nsIContent*        gKeyDownTarget;
 
