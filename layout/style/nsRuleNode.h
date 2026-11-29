@@ -552,6 +552,13 @@ private:
                       // Compute*Data functions don't initialize from
                       // inherited data.
 
+  // Variables computed for style contexts that use this rule node, by the
+  // inherited variables they were computed from; null until this node first
+  // computes a Variables struct. Rule nodes are immutable, so the result
+  // only depends on the inherited variables.
+  struct VariablesCache;
+  VariablesCache* mVariablesCache;
+
   // Reference count. Style contexts hold strong references to their rule node,
   // and rule nodes hold strong references to their parent.
   //

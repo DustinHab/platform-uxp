@@ -2274,6 +2274,51 @@ nsRuleNode::CreateRootNode(nsPresContext* aPresContext)
     nsRuleNode(aPresContext, nullptr, nullptr, SheetType::Unknown, false, 0));
 }
 
+// The last few Variables results of a rule node. Siblings that match the
+// same rules inherit the same variables (shared layers), and so do their
+// descendants once the siblings share their results, so a handful of
+// entries covers nearly all lookups.
+struct nsRuleNode::VariablesCache
+{
+  static const uint32_t kSize = 4;
+
+  struct Entry
+  {
+    // Holding the inherited variables keeps their layers alive, so another
+    // set of variables cannot show up under the same identity.
+    CSSVariableValues mInherited;
+    CSSVariableValues mComputed;
+  };
+
+  VariablesCache() : mCount(0), mNext(0) {}
+
+  const CSSVariableValues* Lookup(const CSSVariableValues& aInherited) const
+  {
+    for (uint32_t i = 0; i < mCount; i++) {
+      if (mEntries[i].mInherited.SharesVariablesWith(aInherited)) {
+        return &mEntries[i].mComputed;
+      }
+    }
+    return nullptr;
+  }
+
+  void Store(const CSSVariableValues& aInherited,
+             const CSSVariableValues& aComputed)
+  {
+    Entry& entry = mEntries[mNext];
+    entry.mInherited = aInherited;
+    entry.mComputed = aComputed;
+    mNext = (mNext + 1) % kSize;
+    if (mCount < kSize) {
+      mCount++;
+    }
+  }
+
+  Entry mEntries[kSize];
+  uint32_t mCount;
+  uint32_t mNext;
+};
+
 nsRuleNode::nsRuleNode(nsPresContext* aContext, nsRuleNode* aParent,
                        nsIStyleRule* aRule, SheetType aLevel,
                        bool aIsImportant, int32_t aLayerIndex)
@@ -2286,6 +2331,7 @@ nsRuleNode::nsRuleNode(nsPresContext* aContext, nsRuleNode* aParent,
     mLayerIndex(aLayerIndex),
     mNoneBits(aParent ? aParent->mNoneBits & NS_RULE_NODE_HAS_ANIMATION_DATA :
                         0),
+    mVariablesCache(nullptr),
     mRefCnt(0)
 {
   MOZ_ASSERT(aContext);
@@ -2319,6 +2365,8 @@ nsRuleNode::~nsRuleNode()
 
   if (mStyleData.mResetData || mStyleData.mInheritedData)
     mStyleData.Destroy(mDependentBits, mPresContext);
+
+  delete mVariablesCache;
 }
 
 nsRuleNode*
@@ -3168,6 +3216,27 @@ const void*
 nsRuleNode::WalkRuleTree(const nsStyleStructID aSID,
                          nsStyleContext* aContext)
 {
+  // Variables are never cached in the rule tree, so every style context
+  // would walk all its rules and resolve every declared variable again. If
+  // this node computed variables from the same inherited ones before, reuse
+  // that result (ComputeVariablesData would compute the very same).
+  if (aSID == eStyleStruct_Variables && mVariablesCache) {
+    nsStyleContext* parentContext = aContext->GetParent();
+    // Like COMPUTE_START_INHERITED, the root inherits no variables.
+    CSSVariableValues noVariables;
+    const CSSVariableValues& inherited =
+      parentContext ? parentContext->StyleVariables()->mVariables
+                    : noVariables;
+    const CSSVariableValues* computed = mVariablesCache->Lookup(inherited);
+    if (computed) {
+      nsStyleVariables* variables =
+        new (mPresContext) nsStyleVariables(mPresContext);
+      variables->mVariables = *computed;
+      // Owned by the context like any computed, uncacheable struct.
+      return variables;
+    }
+  }
+
   // use placement new[] on the result of alloca() to allocate a
   // variable-sized stack array, including execution of constructors,
   // and use an RAII class to run the destructors too.
@@ -11247,12 +11316,22 @@ nsRuleNode::ComputeVariablesData(void* aStartStruct,
              "shouldn't be in ComputeVariablesData if there were no variable "
              "declarations specified");
 
+  // Start from the inherited variables (sharing their layers), so that the
+  // resolver only handles the declared variables and the inherited ones they
+  // reference, and the result only stores what changed.
+  variables->mVariables = parentVariables->mVariables;
   CSSVariableResolver resolver(&variables->mVariables);
   resolver.Resolve(&parentVariables->mVariables,
                    aRuleData->mVariables);
   aRuleData->mVariables->ResolveRevertLayerFallbacks(&parentVariables->mVariables,
                                                      &variables->mVariables);
   conditions.SetUncacheable();
+
+  // See WalkRuleTree: |this| is the rule node of aContext.
+  if (!mVariablesCache) {
+    mVariablesCache = new VariablesCache();
+  }
+  mVariablesCache->Store(parentVariables->mVariables, variables->mVariables);
 
   COMPUTE_END_INHERITED(Variables, variables)
 }
