@@ -450,6 +450,7 @@ struct MOZ_STACK_CLASS TreeMatchContext {
     , mIsTopmostScope(false)
     , mForAssignedSlot(false)
     , mRelativeSelectorAnchor(nullptr)
+    , mNonSubjectDepth(0)
   {
     if (aMatchVisited != eNeverMatchVisited) {
       nsILoadContext* loadContext = mDocument->GetLoadContext();
@@ -472,6 +473,11 @@ struct MOZ_STACK_CLASS TreeMatchContext {
   // relative selector.  This is deliberately separate from mScopes: an
   // explicit :scope inside :has() still refers to the API/style scope.
   mozilla::dom::Element* mRelativeSelectorAnchor;
+
+  // Greater than zero while matching a compound other than the subject of
+  // the selector (in nsCSSRuleUtils::SelectorMatchesTree): a :has() there
+  // decides the style of other elements than its anchor.
+  uint32_t mNonSubjectDepth;
 };
 
 struct MOZ_STACK_CLASS RuleProcessorData {

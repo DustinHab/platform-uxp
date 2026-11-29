@@ -314,9 +314,16 @@ public:
   // the container is null, no work is needed.
   void RestyleForAppend(nsIContent* aContainer, nsIContent* aFirstNewContent);
 
-  // Restyle a subtree containing any :has() anchor affected by a change at
-  // or below aNode. Returns true when such a restyle was posted.
+  // Restyle the :has() anchors affected by a change at or below aNode.
+  // Returns true when a restyle of a subtree containing aNode was posted.
   bool RestyleForHasPseudoClassChange(nsINode* aNode);
+
+  // The nsCSSRuleUtils::HasDependency bits of aNode.
+  static uintptr_t HasDependencyBits(nsINode* aNode);
+
+  // Restyles a :has() anchor as its bits require; returns true for a
+  // subtree restyle.
+  bool RestyleHasAnchor(mozilla::dom::Element* aAnchor, uintptr_t aBits);
 
   // Process any pending restyles. This should be called after
   // CreateNeededFrames.

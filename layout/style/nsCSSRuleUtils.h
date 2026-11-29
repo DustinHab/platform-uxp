@@ -81,6 +81,22 @@ struct nsCSSRuleUtils
     nsCSSSelectorList* aList,
     TreeMatchContext& aTreeMatchContext);
 
+  /**
+   * Bits of the nsGkAtoms::hasSelectorDependency property, set while styling
+   * by RelativeSelectorListMatches and read by
+   * RestyleManager::RestyleForHasPseudoClassChange.
+   */
+  enum HasDependency : uintptr_t {
+    // On an anchor: its own style depends on its :has() result.
+    eHasDependencySelf = 1 << 0,
+    // On an anchor: the style of other elements (its descendants, its later
+    // siblings and their descendants) depends on its :has() result.
+    eHasDependencyOthers = 1 << 1,
+    // On a parent: a child is an anchor whose :has() result depends on its
+    // following siblings and their descendants.
+    eHasDependencySiblingAnchorChild = 1 << 2,
+  };
+
 #ifdef DEBUG
   static bool HasPseudoClassSelectorArgsWithCombinators(
     nsCSSSelector* aSelector);

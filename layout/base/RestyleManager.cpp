@@ -401,24 +401,57 @@ RestyleManager::RestyleForHasPseudoClassChange(nsINode* aNode)
     return false;
   }
 
-  Element* affectedRoot = nullptr;
+  // Every anchor whose :has() result may change is an ancestor of aNode (or
+  // aNode itself), or, for :has(+ ...) and :has(~ ...), a child of one that
+  // comes before it. Restyle just the anchor when only its own style depends
+  // on the result; its subtree and later siblings otherwise. (This used to
+  // restyle the whole subtree of the outermost anchor, often the root
+  // element, for every node a page appended while loading.)
+  bool coversNode = false;
   for (nsINode* node = aNode; node; node = node->GetParentNode()) {
-    if (!node->GetProperty(nsGkAtoms::hasSelectorDependency)) {
+    uintptr_t bits = HasDependencyBits(node);
+    if (!bits) {
       continue;
     }
-    if (node->IsElement()) {
-      affectedRoot = node->AsElement();
-    } else if (ShadowRoot* shadow = ShadowRoot::FromNode(node)) {
-      affectedRoot = shadow->GetHost();
+    if (node->IsElement() && RestyleHasAnchor(node->AsElement(), bits)) {
+      coversNode = true;
+    }
+    if (bits & nsCSSRuleUtils::eHasDependencySiblingAnchorChild) {
+      for (nsIContent* child = node->GetFirstChild();
+           child;
+           child = child->GetNextSibling()) {
+        if (child->IsElement()) {
+          RestyleHasAnchor(child->AsElement(), HasDependencyBits(child));
+        }
+      }
     }
   }
+  return coversNode;
+}
 
-  if (!affectedRoot) {
-    return false;
+/* static */ uintptr_t
+RestyleManager::HasDependencyBits(nsINode* aNode)
+{
+  if (!aNode->HasProperties()) {
+    return 0;
   }
+  return reinterpret_cast<uintptr_t>(
+    aNode->GetProperty(nsGkAtoms::hasSelectorDependency));
+}
 
-  PostRestyleEvent(affectedRoot, eRestyle_Subtree, nsChangeHint(0));
-  return true;
+bool
+RestyleManager::RestyleHasAnchor(Element* aAnchor, uintptr_t aBits)
+{
+  if (aBits & nsCSSRuleUtils::eHasDependencyOthers) {
+    PostRestyleEvent(aAnchor,
+                     nsRestyleHint(eRestyle_Subtree | eRestyle_LaterSiblings),
+                     nsChangeHint(0));
+    return true;
+  }
+  if (aBits & nsCSSRuleUtils::eHasDependencySelf) {
+    PostRestyleEvent(aAnchor, eRestyle_Self, nsChangeHint(0));
+  }
+  return false;
 }
 
 /* static */ uint64_t

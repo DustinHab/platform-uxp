@@ -1442,6 +1442,11 @@ nsCSSRuleUtils::SelectorMatchesTree(Element* aPrevElement,
                                     SelectorMatchesTreeFlags aFlags)
 {
   MOZ_ASSERT(!aSelector || !aSelector->IsPseudoElement());
+  // The compounds matched from here are not the subject of the selector; a
+  // :has() in them decides the style of other elements (see
+  // RelativeSelectorListMatches).
+  AutoRestore<uint32_t> nonSubjectDepth(aTreeMatchContext.mNonSubjectDepth);
+  aTreeMatchContext.mNonSubjectDepth++;
   nsCSSSelector* selector = aSelector;
   Element* prevElement = aPrevElement;
   bool crossedShadowRootBoundary = false;
@@ -1681,6 +1686,22 @@ nsCSSRuleUtils::SelectorListMatches(Element* aElement,
                              aPreventComplexSelectors);
 }
 
+// Adds aBits to the hasSelectorDependency property of aNode (see
+// nsCSSRuleUtils::HasDependency), without touching the property table when
+// they are set already.
+static void
+MarkHasDependency(nsINode* aNode, uintptr_t aBits)
+{
+  uintptr_t old = aNode->HasProperties()
+    ? reinterpret_cast<uintptr_t>(
+        aNode->GetProperty(nsGkAtoms::hasSelectorDependency))
+    : 0;
+  if ((old | aBits) != old) {
+    aNode->SetProperty(nsGkAtoms::hasSelectorDependency,
+                       reinterpret_cast<void*>(old | aBits));
+  }
+}
+
 static inline bool
 matchesCandidate(Element* aCandidate,
                  nsCSSSelectorList* aRelativeSelector,
@@ -1738,15 +1759,30 @@ nsCSSRuleUtils::RelativeSelectorListMatches(
 
   // :has() reverses the usual direction of selector invalidation.  The
   // restyle manager uses these conservative markers to promote changes in the
-  // anchor's descendants, or in following sibling subtrees, back to a subtree
-  // that contains the anchor.
+  // anchor's descendants, or in following sibling subtrees, back to the
+  // anchor: just the anchor if only its own style depends on the result, its
+  // subtree and later siblings if the style of other elements does (a :has()
+  // in a compound that is not the subject). The parent is marked when the
+  // result depends on following siblings, whose changes do not pass the
+  // anchor on their way up.
   if (aTreeMatchContext.mForStyling) {
-    aAnchor->SetProperty(nsGkAtoms::hasSelectorDependency,
-                         reinterpret_cast<void*>(1));
-    nsIContent* parent = aAnchor->GetParent();
-    if (parent) {
-      parent->SetProperty(nsGkAtoms::hasSelectorDependency,
-                          reinterpret_cast<void*>(1));
+    MarkHasDependency(aAnchor, aTreeMatchContext.mNonSubjectDepth
+                                 ? eHasDependencyOthers
+                                 : eHasDependencySelf);
+    for (nsCSSSelectorList* relative = aList;
+         relative;
+         relative = relative->mNext) {
+      nsCSSSelector* leftmost = relative->mSelectors;
+      while (leftmost->mNext && leftmost->mNext->mNext) {
+        leftmost = leftmost->mNext;
+      }
+      char16_t op = leftmost->mNext ? leftmost->mNext->mOperator : 0;
+      if (op == char16_t('+') || op == char16_t('~')) {
+        if (nsIContent* parent = aAnchor->GetParent()) {
+          MarkHasDependency(parent, eHasDependencySiblingAnchorChild);
+        }
+        break;
+      }
     }
   }
 
