@@ -261,6 +261,18 @@ RestyleManager::ContentStateChanged(nsIContent* aContent,
   ContentStateChangedInternal(aElement, aStateMask, &changeHint, &restyleHint);
 
   PostRestyleEvent(aElement, restyleHint, changeHint);
+
+  // An image going from loading to loaded or broken only changes the
+  // non-standard image state pseudo-classes, which :has() arguments do not
+  // use in practice; promoting every image load inside a :has() anchor to a
+  // restyle of the anchor's whole subtree is what made such pages slow.
+  const EventStates imageStates = NS_EVENT_STATE_BROKEN |
+                                  NS_EVENT_STATE_USERDISABLED |
+                                  NS_EVENT_STATE_SUPPRESSED |
+                                  NS_EVENT_STATE_LOADING;
+  if (!aStateMask.HasAtLeastOneOfStates(~imageStates)) {
+    return;
+  }
   RestyleForHasPseudoClassChange(aElement);
 }
 
@@ -379,6 +391,16 @@ RestyleManager::AttributeChanged(Element* aElement,
 bool
 RestyleManager::RestyleForHasPseudoClassChange(nsINode* aNode)
 {
+  // :has() only matches the anchor's own descendants and following siblings
+  // (see nsCSSRuleUtils::RelativeSelectorListMatches); native anonymous
+  // content such as scrollbars and form control internals, and XBL anonymous
+  // content, is never among them. Layout keeps changing scrollbar attributes
+  // while a page grows, and each change used to restyle the whole subtree of
+  // the outermost :has() anchor, often the root element.
+  if (aNode->IsInAnonymousSubtree()) {
+    return false;
+  }
+
   Element* affectedRoot = nullptr;
   for (nsINode* node = aNode; node; node = node->GetParentNode()) {
     if (!node->GetProperty(nsGkAtoms::hasSelectorDependency)) {
