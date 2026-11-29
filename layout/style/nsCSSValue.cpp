@@ -10,6 +10,8 @@
 
 #include "nsCSSValue.h"
 
+#include "CSSVariableValues.h"
+
 #include "mozilla/StyleSheetInlines.h"
 #include "mozilla/Likely.h"
 #include "mozilla/Move.h"
@@ -3518,12 +3520,33 @@ nsCSSValueGradient::SizeOfIncludingThis(mozilla::MallocSizeOf aMallocSizeOf) con
 
 // --- nsCSSValueTokenStream ------------
 
+// The last few values a token stream resolved to, by the variables they were
+// resolved with (held, so that no other variables can show up under the same
+// identity).
+struct nsCSSValueTokenStream::ResolvedValues
+{
+  static const uint32_t kSize = 2;
+
+  struct Entry
+  {
+    CSSVariableValues mVariables;
+    nsCSSValue mValue;
+  };
+
+  ResolvedValues() : mCount(0), mNext(0) {}
+
+  Entry mEntries[kSize];
+  uint32_t mCount;
+  uint32_t mNext;
+};
+
 nsCSSValueTokenStream::nsCSSValueTokenStream()
   : mPropertyID(eCSSProperty_UNKNOWN)
   , mShorthandPropertyID(eCSSProperty_UNKNOWN)
   , mLevel(SheetType::Count)
   , mIsImportant(false)
   , mLayerIndex(0)
+  , mResolvedValues(nullptr)
 {
   MOZ_COUNT_CTOR(nsCSSValueTokenStream);
 }
@@ -3531,6 +3554,41 @@ nsCSSValueTokenStream::nsCSSValueTokenStream()
 nsCSSValueTokenStream::~nsCSSValueTokenStream()
 {
   MOZ_COUNT_DTOR(nsCSSValueTokenStream);
+  delete mResolvedValues;
+}
+
+const nsCSSValue*
+nsCSSValueTokenStream::FindResolvedValue(const CSSVariableValues& aVariables) const
+{
+  if (!mResolvedValues) {
+    return nullptr;
+  }
+  for (uint32_t i = 0; i < mResolvedValues->mCount; i++) {
+    const ResolvedValues::Entry& entry = mResolvedValues->mEntries[i];
+    if (entry.mVariables.SharesVariablesWith(aVariables)) {
+      return &entry.mValue;
+    }
+  }
+  return nullptr;
+}
+
+void
+nsCSSValueTokenStream::StoreResolvedValue(const CSSVariableValues& aVariables,
+                                          const nsCSSValue& aValue)
+{
+  if (aValue.GetUnit() == eCSSUnit_Null) {
+    return;
+  }
+  if (!mResolvedValues) {
+    mResolvedValues = new ResolvedValues();
+  }
+  ResolvedValues::Entry& entry = mResolvedValues->mEntries[mResolvedValues->mNext];
+  entry.mVariables = aVariables;
+  entry.mValue = aValue;
+  mResolvedValues->mNext = (mResolvedValues->mNext + 1) % ResolvedValues::kSize;
+  if (mResolvedValues->mCount < ResolvedValues::kSize) {
+    mResolvedValues->mCount++;
+  }
 }
 
 size_t

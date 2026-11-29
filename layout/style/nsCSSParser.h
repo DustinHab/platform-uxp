@@ -307,6 +307,10 @@ public:
    * If the property cannot be parsed, it will be treated as if 'initial' or
    * 'inherit' were specified, for non-inherited and inherited properties
    * respectively.
+   *
+   * If aResolvedValue is not null, it receives the value of aPropertyID as
+   * it was before being copied to the rule data, for use with
+   * MapResolvedPropertyInto.
    */
   void ParsePropertyWithVariableReferences(
                                    nsCSSPropertyID aPropertyID,
@@ -319,7 +323,17 @@ public:
                                    nsIPrincipal* aDocPrincipal,
                                    mozilla::CSSStyleSheet* aSheet,
                                    uint32_t aLineNumber,
-                                   uint32_t aLineOffset);
+                                   uint32_t aLineOffset,
+                                   nsCSSValue* aResolvedValue = nullptr);
+
+  /**
+   * Stores aValue, a value of the longhand aPropertyID that
+   * ParsePropertyWithVariableReferences returned before for the same token
+   * stream and variables, in aRuleData just like that function does.
+   */
+  void MapResolvedPropertyInto(nsCSSPropertyID aPropertyID,
+                               const nsCSSValue& aValue,
+                               nsRuleData* aRuleData);
 
   bool ParseCounterStyleName(const nsAString& aBuffer,
                              nsIURI* aURL,

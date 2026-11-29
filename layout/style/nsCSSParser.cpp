@@ -713,7 +713,12 @@ public:
                                            nsIPrincipal* aDocPrincipal,
                                            CSSStyleSheet* aSheet,
                                            uint32_t aLineNumber,
-                                           uint32_t aLineOffset);
+                                           uint32_t aLineOffset,
+                                           nsCSSValue* aResolvedValue);
+
+  void MapResolvedPropertyInto(nsCSSPropertyID aPropertyID,
+                               const nsCSSValue& aValue,
+                               nsRuleData* aRuleData);
 
   bool AgentRulesEnabled() const {
     return mParsingMode == css::eAgentSheetFeatures;
@@ -3478,7 +3483,8 @@ CSSParserImpl::ParsePropertyWithVariableReferences(
                                             nsIPrincipal* aDocPrincipal,
                                             CSSStyleSheet* aSheet,
                                             uint32_t aLineNumber,
-                                            uint32_t aLineOffset)
+                                            uint32_t aLineOffset,
+                                            nsCSSValue* aResolvedValue)
 {
   mTempData.AssertInitialState();
 
@@ -3550,10 +3556,28 @@ CSSParserImpl::ParsePropertyWithVariableReferences(
     mTempData.AddLonghandProperty(aPropertyID, defaultValue);
   }
 
+  // Before copying: mapping may turn an image URL into an image value of
+  // this document.
+  if (aResolvedValue) {
+    *aResolvedValue = mTempData.LonghandValue(aPropertyID);
+  }
+
   // Copy the property value into the rule data.
   mTempData.MapRuleInfoInto(aPropertyID, aRuleData);
 
   mTempData.ClearProperty(propertyToParse);
+  mTempData.AssertInitialState();
+}
+
+void
+CSSParserImpl::MapResolvedPropertyInto(nsCSSPropertyID aPropertyID,
+                                       const nsCSSValue& aValue,
+                                       nsRuleData* aRuleData)
+{
+  mTempData.AssertInitialState();
+  mTempData.AddLonghandProperty(aPropertyID, aValue);
+  mTempData.MapRuleInfoInto(aPropertyID, aRuleData);
+  mTempData.ClearProperty(aPropertyID);
   mTempData.AssertInitialState();
 }
 
@@ -20090,13 +20114,24 @@ nsCSSParser::ParsePropertyWithVariableReferences(
                                             nsIPrincipal* aDocPrincipal,
                                             CSSStyleSheet* aSheet,
                                             uint32_t aLineNumber,
-                                            uint32_t aLineOffset)
+                                            uint32_t aLineOffset,
+                                            nsCSSValue* aResolvedValue)
 {
   static_cast<CSSParserImpl*>(mImpl)->
     ParsePropertyWithVariableReferences(aPropertyID, aShorthandPropertyID,
                                         aValue, aVariables, aRuleData, aDocURL,
                                         aBaseURL, aDocPrincipal, aSheet,
-                                        aLineNumber, aLineOffset);
+                                        aLineNumber, aLineOffset,
+                                        aResolvedValue);
+}
+
+void
+nsCSSParser::MapResolvedPropertyInto(nsCSSPropertyID aPropertyID,
+                                     const nsCSSValue& aValue,
+                                     nsRuleData* aRuleData)
+{
+  static_cast<CSSParserImpl*>(mImpl)->
+    MapResolvedPropertyInto(aPropertyID, aValue, aRuleData);
 }
 
 bool

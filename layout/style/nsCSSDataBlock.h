@@ -230,6 +230,13 @@ public:
   void AddLonghandProperty(nsCSSPropertyID aProperty, const nsCSSValue& aValue);
 
   /**
+   * The value stored for the longhand |aProperty| (a null value if none).
+   */
+  const nsCSSValue& LonghandValue(nsCSSPropertyID aProperty) const {
+    return *PropertyAt(aProperty);
+  }
+
+  /**
    * Clear the state of this expanded block.
    */
   void Clear();

@@ -3090,13 +3090,25 @@ nsRuleNode::ResolveVariableReferences(const nsStyleStructID aSID,
     // the ImageValue that is created into the token stream object's
     // mImageValues table; see the comment above mImageValues for why.
 
-    // XXX Should pass in sheet here (see bug 952338).
-    parser.ParsePropertyWithVariableReferences(
-        tokenStream->mPropertyID, tokenStream->mShorthandPropertyID,
-        tokenStream->mTokenStream, variables, aRuleData,
-        tokenStream->mSheetURI, tokenStream->mBaseURI,
-        tokenStream->mSheetPrincipal, nullptr,
-        tokenStream->mLineNumber, tokenStream->mLineOffset);
+    // Every style context using this rule would resolve and parse the value
+    // again, a shorthand once for each of its longhands; reuse the value it
+    // got with the same variables (shared between related style contexts).
+    const nsCSSValue* resolved = tokenStream->FindResolvedValue(*variables);
+    if (resolved) {
+      parser.MapResolvedPropertyInto(tokenStream->mPropertyID, *resolved,
+                                     aRuleData);
+    } else {
+      nsCSSValue resolvedValue;
+      // XXX Should pass in sheet here (see bug 952338).
+      parser.ParsePropertyWithVariableReferences(
+          tokenStream->mPropertyID, tokenStream->mShorthandPropertyID,
+          tokenStream->mTokenStream, variables, aRuleData,
+          tokenStream->mSheetURI, tokenStream->mBaseURI,
+          tokenStream->mSheetPrincipal, nullptr,
+          tokenStream->mLineNumber, tokenStream->mLineOffset,
+          &resolvedValue);
+      tokenStream->StoreResolvedValue(*variables, resolvedValue);
+    }
     aRuleData->mConditions.SetUncacheable();
     anyTokenStreams = true;
   }

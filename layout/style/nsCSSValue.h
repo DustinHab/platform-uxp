@@ -616,6 +616,7 @@ struct nsCSSValueTriplet_heap;
 class nsCSSValueFloatColor;
 
 namespace mozilla {
+class CSSVariableValues;
 namespace css {
 enum class ColorMixColorSpace;
 struct ColorMixValue;
@@ -1871,6 +1872,22 @@ public:
 
   size_t SizeOfIncludingThis(mozilla::MallocSizeOf aMallocSizeOf) const;
 
+  /**
+   * The value of mPropertyID that this token stream resolved and parsed to
+   * with the given variables before (see
+   * nsRuleNode::ResolveVariableReferences), or null. It only depends on the
+   * variables: everything else that goes into resolving and parsing it is
+   * part of this object. Variables are matched by identity (shared layers),
+   * as style contexts inheriting the same variables share them. Main thread
+   * only, like style resolution.
+   */
+  const nsCSSValue*
+  FindResolvedValue(const mozilla::CSSVariableValues& aVariables) const;
+
+  /** Remembers aValue as the value for aVariables (a few at most). */
+  void StoreResolvedValue(const mozilla::CSSVariableValues& aVariables,
+                          const nsCSSValue& aValue);
+
   // The property that has mTokenStream as its unparsed specified value.
   // When a variable reference is used in a shorthand property, a
   // TokenStream value is stored as the specified value for each of its
@@ -1900,6 +1917,9 @@ public:
   int32_t mLayerIndex;
 
 private:
+  struct ResolvedValues;
+  ResolvedValues* mResolvedValues;
+
   nsCSSValueTokenStream(const nsCSSValueTokenStream& aOther) = delete;
   nsCSSValueTokenStream& operator=(const nsCSSValueTokenStream& aOther) = delete;
 };
