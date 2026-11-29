@@ -236,6 +236,31 @@ static inline void mi_prim_tls_slot_set(size_t slot, void* value) mi_attr_noexce
 #endif
 
 
+// Darwin on 32-bit PowerPC: G3/G4 processors have no user readable thread
+// register, so pthread_getspecific (and thus every thread id and theap lookup
+// in malloc and free) goes through the commpage and a trap into the kernel.
+// The main thread, which does most allocations, is recognised by its stack
+// pointer instead (its stack is never freed, so no other thread can ever run
+// on it), and its thread id and theap slots are mirrored in globals that only
+// the main thread uses. Defined and set up in `prim/unix/prim.c`.
+#if defined(__APPLE__) && defined(__POWERPC__) && !defined(__ppc64__)
+#define MI_PPC_MAIN_FAST  1
+extern mi_decl_hidden uintptr_t     _mi_ppc_main_stack_lo;
+extern mi_decl_hidden uintptr_t     _mi_ppc_main_stack_size;   // 0 until set up
+extern mi_decl_hidden mi_threadid_t _mi_ppc_main_tid;
+extern mi_decl_hidden mi_theap_t*   _mi_ppc_main_theap_default;
+extern mi_decl_hidden mi_theap_t*   _mi_ppc_main_theap_cached;
+void _mi_ppc_main_init(void);
+
+static inline bool _mi_ppc_on_main(void) {
+  uintptr_t sp;
+  __asm__ ("mr %0,r1" : "=r" (sp));
+  return (sp - _mi_ppc_main_stack_lo) < _mi_ppc_main_stack_size;
+}
+#else
+#define MI_PPC_MAIN_FAST  0
+#endif
+
 // defined in `init.c`; do not use these directly
 extern mi_decl_hidden mi_decl_thread mi_theap_t* __mi_theap_main;     // theap belonging to the main heap
 extern mi_decl_hidden bool _mi_process_is_initialized;                // has mi_process_init been called?
@@ -302,6 +327,9 @@ static inline mi_threadid_t __mi_prim_thread_id(void) mi_attr_noexcept {
 #elif MI_HAS_TLS_SLOT
 
 static inline mi_threadid_t __mi_prim_thread_id(void) mi_attr_noexcept {
+  #if MI_PPC_MAIN_FAST
+  if mi_likely(_mi_ppc_on_main()) { return _mi_ppc_main_tid; }
+  #endif
   #if defined(__BIONIC__)
     // issue #384, #495: on the Bionic libc (Android), slot 1 is the thread id
     // see: https://github.com/aosp-mirror/platform_bionic/blob/c44b1d0676ded732df4b3b21c5f798eacae93228/libc/platform/bionic/tls_defines.h#L86
@@ -474,6 +502,9 @@ extern mi_decl_hidden pthread_key_t _mi_theap_default_key;
 extern mi_decl_hidden pthread_key_t _mi_theap_cached_key;
 
 static inline mi_theap_t* _mi_theap_default(void) {
+  #if MI_PPC_MAIN_FAST
+  if mi_likely(_mi_ppc_on_main()) { return _mi_ppc_main_theap_default; }
+  #endif
   #if !MI_TLS_MODEL_DYNAMIC_PTHREADS_DEFAULT_ENTRY_IS_NULL
   // we can skip this check if using the initial key will return NULL from pthread_getspecific
   if mi_unlikely(_mi_theap_default_key==0) { return NULL; }
@@ -482,6 +513,9 @@ static inline mi_theap_t* _mi_theap_default(void) {
 }
 
 static inline mi_theap_t* _mi_theap_cached(void) {
+  #if MI_PPC_MAIN_FAST
+  if mi_likely(_mi_ppc_on_main()) { return _mi_ppc_main_theap_cached; }
+  #endif
   #if !MI_TLS_MODEL_DYNAMIC_PTHREADS_DEFAULT_ENTRY_IS_NULL
   // we can skip this check if using the initial key will return NULL from pthread_getspecific
   if mi_unlikely(_mi_theap_cached_key==0) { return NULL; }

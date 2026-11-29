@@ -925,7 +925,12 @@ void _mi_theap_cached_set(mi_theap_t* theap) {
   #elif MI_TLS_MODEL_DYNAMIC_WIN32
     mi_win_tls_slot_set(_mi_theap_cached_slot, _mi_theap_cached_expansion_slot, theap);
   #elif MI_TLS_MODEL_DYNAMIC_PTHREADS
-    if (_mi_theap_cached_key!=0) pthread_setspecific(_mi_theap_cached_key, theap);
+    if (_mi_theap_cached_key!=0) {
+      pthread_setspecific(_mi_theap_cached_key, theap);
+      #if MI_PPC_MAIN_FAST
+      if (_mi_ppc_on_main()) { _mi_ppc_main_theap_cached = theap; }
+      #endif
+    }
   #endif
   // update refcounts (so cached theap memory keeps available until no longer cached)
   _mi_theap_incref(theap);
@@ -944,7 +949,12 @@ void _mi_theap_default_set(mi_theap_t* theap)  {
   #elif MI_TLS_MODEL_DYNAMIC_WIN32
     mi_win_tls_slot_set(_mi_theap_default_slot, _mi_theap_default_expansion_slot, theap);
   #elif MI_TLS_MODEL_DYNAMIC_PTHREADS
-    if (_mi_theap_default_key!=0) pthread_setspecific(_mi_theap_default_key, theap);
+    if (_mi_theap_default_key!=0) {
+      pthread_setspecific(_mi_theap_default_key, theap);
+      #if MI_PPC_MAIN_FAST
+      if (_mi_ppc_on_main()) { _mi_ppc_main_theap_default = theap; }
+      #endif
+    }
   #endif
 
   // set theap main if needed
@@ -1097,6 +1107,10 @@ static void mi_process_init_once(void) mi_attr_noexcept {
   _mi_page_map_init(); // todo: this could fail.. should we abort in that case?
   mi_thread_init();
   _mi_process_is_initialized = true;
+
+  #if MI_PPC_MAIN_FAST
+  _mi_ppc_main_init();
+  #endif
 
   #if defined(_WIN32) && defined(MI_WIN_USE_FLS)
   // On windows, when building as a static lib the FLS cleanup happens to early for the main thread.

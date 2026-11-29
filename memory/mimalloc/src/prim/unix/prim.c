@@ -942,6 +942,49 @@ bool _mi_prim_random_buf(void* buf, size_t buf_len) {
 
 
 //----------------------------------------------------------------
+// Main thread without thread specific data (see `prim.h`)
+//----------------------------------------------------------------
+
+#if MI_PPC_MAIN_FAST
+mi_decl_hidden uintptr_t     _mi_ppc_main_stack_lo = 0;
+mi_decl_hidden uintptr_t     _mi_ppc_main_stack_size = 0;
+mi_decl_hidden mi_threadid_t _mi_ppc_main_tid = 0;
+mi_decl_hidden mi_theap_t*   _mi_ppc_main_theap_default = NULL;
+mi_decl_hidden mi_theap_t*   _mi_ppc_main_theap_cached = NULL;
+
+extern int pthread_main_np(void);
+
+// Called once on process init. Only the main thread qualifies, as the stack of
+// any other thread is freed when it ends and may then be used by a new thread.
+void _mi_ppc_main_init(void) {
+  if (_mi_ppc_main_stack_size != 0 || pthread_main_np() != 1) return;
+  uintptr_t sp;
+  __asm__ volatile ("mr %0,r1" : "=r" (sp));
+  // The VM region holding the current stack pointer: all of it is this stack.
+  vm_address_t addr = (vm_address_t)sp;
+  vm_size_t size = 0;
+  vm_region_basic_info_data_t info;
+  mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT;
+  mach_port_t object = MACH_PORT_NULL;
+  if (vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO,
+                (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS) return;
+  if (sp < (uintptr_t)addr || sp - (uintptr_t)addr >= (uintptr_t)size) return;
+  // The values the thread specific data holds now (as `prim.h` reads them
+  // until the stack range is known).
+  _mi_ppc_main_tid = (mi_threadid_t)pthread_getspecific(0);
+  _mi_ppc_main_theap_default =
+    (_mi_theap_default_key != 0 ? (mi_theap_t*)pthread_getspecific(_mi_theap_default_key) : NULL);
+  _mi_ppc_main_theap_cached =
+    (_mi_theap_cached_key != 0 ? (mi_theap_t*)pthread_getspecific(_mi_theap_cached_key) : NULL);
+  _mi_ppc_main_stack_lo = (uintptr_t)addr;
+  __asm__ volatile ("" ::: "memory");
+  _mi_ppc_main_stack_size = (uintptr_t)size;   // enables the fast path, set last
+  _mi_verbose_message("main thread stack: 0x%zx, %zu KiB\n", (size_t)addr, (size_t)size / MI_KiB);
+}
+#endif
+
+
+//----------------------------------------------------------------
 // Thread init/done
 //----------------------------------------------------------------
 
