@@ -266,11 +266,17 @@ RestyleManager::ContentStateChanged(nsIContent* aContent,
   // non-standard image state pseudo-classes, which :has() arguments do not
   // use in practice; promoting every image load inside a :has() anchor to a
   // restyle of the anchor's whole subtree is what made such pages slow.
-  const EventStates imageStates = NS_EVENT_STATE_BROKEN |
-                                  NS_EVENT_STATE_USERDISABLED |
-                                  NS_EVENT_STATE_SUPPRESSED |
-                                  NS_EVENT_STATE_LOADING;
-  if (!aStateMask.HasAtLeastOneOfStates(~imageStates)) {
+  // Links learn whether they were visited asynchronously, but no candidate
+  // inspected by :has() is ever the relevant link (see
+  // RelativeSelectorListMatches), so :visited never matches there and :link
+  // matches regardless: the visited states cannot change a :has() result.
+  const EventStates ignoredStates = NS_EVENT_STATE_BROKEN |
+                                    NS_EVENT_STATE_USERDISABLED |
+                                    NS_EVENT_STATE_SUPPRESSED |
+                                    NS_EVENT_STATE_LOADING |
+                                    NS_EVENT_STATE_VISITED |
+                                    NS_EVENT_STATE_UNVISITED;
+  if (!aStateMask.HasAtLeastOneOfStates(~ignoredStates)) {
     return;
   }
   RestyleForHasPseudoClassChange(aElement);
