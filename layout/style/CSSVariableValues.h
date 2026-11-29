@@ -163,7 +163,7 @@ private:
   /** A new single layer with all visible variables of this object. */
   Layer* NewFlattenedLayer() const;
 
-  /** All visible variables in index order (cached until the next change). */
+  /** All visible variables in index order (cached on the top layer). */
   const nsTArray<const Variable*>& Merged() const;
 
   /**
@@ -173,8 +173,6 @@ private:
   bool TopVariablesMatch(const CSSVariableValues& aOther) const;
 
   RefPtr<Layer> mLayer;
-  mutable nsTArray<const Variable*> mMerged;
-  mutable bool mMergedValid;
 };
 
 } // namespace mozilla

@@ -68,6 +68,7 @@ public:
     : mRefCnt(0)
     , mParent(aParent)
     , mDepth(aParent ? aParent->mDepth + 1 : 1)
+    , mMergedValid(false)
   {}
 
   void AddRef() { ++mRefCnt; }
@@ -96,27 +97,75 @@ public:
     v.mFirstToken = aFirstToken;
     v.mLastToken = aLastToken;
     v.mRemoved = aRemoved;
+    mMergedValid = false;
+    mMerged.Clear();
   }
+
+  // All visible variables of this layer and the ones below, in index order.
+  // Only a layer without layers on top of it and with a single owner can
+  // change (see MutableTop), so the list stays valid for every other layer
+  // and is shared by all objects holding the layer.
+  const nsTArray<const Variable*>& Merged();
 
   uint32_t mRefCnt;
   RefPtr<Layer> mParent;
   uint32_t mDepth;
   nsTHashtable<NameEntry> mIDs;
   nsTArray<Variable> mVariables;
+  nsTArray<const Variable*> mMerged;
+  bool mMergedValid;
 
 private:
   ~Layer() {}
 };
 
+const nsTArray<const CSSVariableValues::Variable*>&
+CSSVariableValues::Layer::Merged()
+{
+  if (mMergedValid) {
+    return mMerged;
+  }
+  mMerged.Clear();
+  AutoTArray<const Layer*, kMaxLayerDepth + 1> chain;
+  for (const Layer* layer = this; layer; layer = layer->mParent) {
+    chain.AppendElement(layer);
+  }
+  // Lower layers first; a higher layer replaces a variable in place, so
+  // indexes stay as they were when variables were added one by one.
+  nsTHashtable<NameEntry> positions;
+  for (size_t c = chain.Length(); c-- > 0; ) {
+    const Layer* layer = chain[c];
+    for (size_t i = 0, n = layer->mVariables.Length(); i < n; i++) {
+      const Variable* v = &layer->mVariables[i];
+      Key key(v->mVariableName);
+      NameEntry* entry = positions.GetEntry(key);
+      if (entry) {
+        mMerged[entry->mIndex] = v;
+      } else {
+        entry = positions.PutEntry(key);
+        entry->mIndex = mMerged.Length();
+        mMerged.AppendElement(v);
+      }
+    }
+  }
+  size_t kept = 0;
+  for (size_t i = 0, n = mMerged.Length(); i < n; i++) {
+    if (!mMerged[i]->mRemoved) {
+      mMerged[kept++] = mMerged[i];
+    }
+  }
+  mMerged.SetLength(kept);
+  mMergedValid = true;
+  return mMerged;
+}
+
 CSSVariableValues::CSSVariableValues()
-  : mMergedValid(false)
 {
   MOZ_COUNT_CTOR(CSSVariableValues);
 }
 
 CSSVariableValues::CSSVariableValues(const CSSVariableValues& aOther)
   : mLayer(aOther.mLayer)
-  , mMergedValid(false)
 {
   MOZ_COUNT_CTOR(CSSVariableValues);
 }
@@ -134,8 +183,6 @@ CSSVariableValues::operator=(const CSSVariableValues& aOther)
   }
 
   mLayer = aOther.mLayer;
-  mMergedValid = false;
-  mMerged.Clear();
   return *this;
 }
 
@@ -183,49 +230,14 @@ CSSVariableValues::MutableTop()
       mLayer = top;
     }
   }
-  mMergedValid = false;
-  mMerged.Clear();
   return mLayer;
 }
 
 const nsTArray<const CSSVariableValues::Variable*>&
 CSSVariableValues::Merged() const
 {
-  if (mMergedValid) {
-    return mMerged;
-  }
-  mMerged.Clear();
-  AutoTArray<const Layer*, kMaxLayerDepth + 1> chain;
-  for (const Layer* layer = mLayer; layer; layer = layer->mParent) {
-    chain.AppendElement(layer);
-  }
-  // Lower layers first; a higher layer replaces a variable in place, so
-  // indexes stay as they were when variables were added one by one.
-  nsTHashtable<NameEntry> positions;
-  for (size_t c = chain.Length(); c-- > 0; ) {
-    const Layer* layer = chain[c];
-    for (size_t i = 0, n = layer->mVariables.Length(); i < n; i++) {
-      const Variable* v = &layer->mVariables[i];
-      Key key(v->mVariableName);
-      NameEntry* entry = positions.GetEntry(key);
-      if (entry) {
-        mMerged[entry->mIndex] = v;
-      } else {
-        entry = positions.PutEntry(key);
-        entry->mIndex = mMerged.Length();
-        mMerged.AppendElement(v);
-      }
-    }
-  }
-  size_t kept = 0;
-  for (size_t i = 0, n = mMerged.Length(); i < n; i++) {
-    if (!mMerged[i]->mRemoved) {
-      mMerged[kept++] = mMerged[i];
-    }
-  }
-  mMerged.SetLength(kept);
-  mMergedValid = true;
-  return mMerged;
+  static const nsTArray<const Variable*> sNoVariables;
+  return mLayer ? mLayer->Merged() : sNoVariables;
 }
 
 bool
