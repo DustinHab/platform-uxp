@@ -355,8 +355,16 @@ nsBrowserStatusFilter::StartDelayTimer()
     if (!mTimer)
         return NS_ERROR_FAILURE;
 
+#if defined(__ppc__) || defined(__powerpc__)
+    // Each status or progress update runs the browser's progress listeners
+    // in JS and repaints the status panel, several milliseconds on a G4;
+    // pass them on at most once a second instead of every 160 ms.
+    const uint32_t delay = 1000;
+#else
+    const uint32_t delay = 160;
+#endif
     return mTimer->InitWithNamedFuncCallback(
-        TimeoutHandler, this, 160, nsITimer::TYPE_ONE_SHOT,
+        TimeoutHandler, this, delay, nsITimer::TYPE_ONE_SHOT,
         "nsBrowserStatusFilter::TimeoutHandler");
 }
 
