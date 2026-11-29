@@ -9,20 +9,30 @@
 
 #include "nsCSSScanner.h"
 #include "nsDataHashtable.h"
+#include "nsString.h"
 #include "nsTArray.h"
+#include "mozilla/RefPtr.h"
 
 namespace mozilla {
 
 class CSSVariableResolver;
 
+/**
+ * The computed variables of a style context.
+ *
+ * Variables live in a chain of reference counted layers: copying an object
+ * shares its layers, and changing a copy adds a layer with just the changed
+ * variables on top of the shared ones. An element that sets one custom
+ * property thus no longer copies every inherited variable (pages with design
+ * tokens inherit hundreds of them). The chain is flattened again once it
+ * gets deeper than a few layers, so lookups stay cheap.
+ */
 class CSSVariableValues
 {
 public:
   CSSVariableValues();
   CSSVariableValues(const CSSVariableValues& aOther);
-#ifdef DEBUG
   ~CSSVariableValues();
-#endif
   CSSVariableValues& operator=(const CSSVariableValues& aOther);
 
   bool operator==(const CSSVariableValues& aOther) const;
@@ -105,12 +115,20 @@ public:
    */
   void AddVariablesToResolver(CSSVariableResolver* aResolver) const;
 
+  /**
+   * Whether this object and aOther share all their variables, i.e. one is an
+   * unchanged copy of the other.
+   */
+  bool SharesVariablesWith(const CSSVariableValues& aOther) const
+    { return mLayer == aOther.mLayer; }
+
 private:
   struct Variable
   {
     Variable()
       : mFirstToken(eCSSTokenSerialization_Nothing)
       , mLastToken(eCSSTokenSerialization_Nothing)
+      , mRemoved(false)
     {}
 
     Variable(const nsAString& aVariableName,
@@ -121,29 +139,42 @@ private:
       , mValue(aValue)
       , mFirstToken(aFirstToken)
       , mLastToken(aLastToken)
+      , mRemoved(false)
     {}
 
     nsString mVariableName;
     nsString mValue;
     nsCSSTokenSerializationType mFirstToken;
     nsCSSTokenSerializationType mLastToken;
+    // Removed in this layer although a lower layer may have it.
+    bool mRemoved;
   };
 
-  /**
-   * Adds all the variables from aOther into this object.
-   */
-  void CopyVariablesFrom(const CSSVariableValues& aOther);
+  struct Key;
+  class NameEntry;
+  class Layer;
+
+  /** The visible variable called aName, or null. */
+  const Variable* Find(const nsAString& aName) const;
+
+  /** The top layer, made private to this object first if it is shared. */
+  Layer* MutableTop();
+
+  /** A new single layer with all visible variables of this object. */
+  Layer* NewFlattenedLayer() const;
+
+  /** All visible variables in index order (cached until the next change). */
+  const nsTArray<const Variable*>& Merged() const;
 
   /**
-   * Map of variable names to IDs.  Variable IDs are indexes into
-   * mVariables.
+   * Whether every variable set in our top layer has the same visible value
+   * in aOther.
    */
-  nsDataHashtable<nsStringHashKey, size_t> mVariableIDs;
+  bool TopVariablesMatch(const CSSVariableValues& aOther) const;
 
-  /**
-   * Array of variables, indexed by variable ID.
-   */
-  nsTArray<Variable> mVariables;
+  RefPtr<Layer> mLayer;
+  mutable nsTArray<const Variable*> mMerged;
+  mutable bool mMergedValid;
 };
 
 } // namespace mozilla

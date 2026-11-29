@@ -8,26 +8,123 @@
 #include "CSSVariableValues.h"
 
 #include "CSSVariableResolver.h"
+#include "mozilla/HashFunctions.h"
+#include "nsTHashtable.h"
+#include "PLDHashTable.h"
 
 namespace mozilla {
 
+// Deeper chains are flattened into a single layer when they change again.
+static const uint32_t kMaxLayerDepth = 6;
+
+// A variable name with its hash, computed once per lookup and reused for
+// every layer.
+struct CSSVariableValues::Key
+{
+  const nsAString* mName;
+  PLDHashNumber mHash;
+
+  explicit Key(const nsAString& aName)
+    : mName(&aName)
+    , mHash(HashString(aName.BeginReading(), aName.Length()))
+  {}
+};
+
+class CSSVariableValues::NameEntry : public PLDHashEntryHdr
+{
+public:
+  typedef const Key& KeyType;
+  typedef const Key* KeyTypePointer;
+
+  explicit NameEntry(KeyTypePointer aKey)
+    : mName(*aKey->mName)
+    , mHash(aKey->mHash)
+    , mIndex(0)
+  {}
+  NameEntry(const NameEntry& aOther)
+    : mName(aOther.mName)
+    , mHash(aOther.mHash)
+    , mIndex(aOther.mIndex)
+  {}
+  ~NameEntry() {}
+
+  bool KeyEquals(KeyTypePointer aKey) const
+  {
+    return mHash == aKey->mHash && mName.Equals(*aKey->mName);
+  }
+  static KeyTypePointer KeyToPointer(KeyType aKey) { return &aKey; }
+  static PLDHashNumber HashKey(KeyTypePointer aKey) { return aKey->mHash; }
+  enum { ALLOW_MEMMOVE = true };
+
+  nsString mName;
+  PLDHashNumber mHash;
+  uint32_t mIndex;  // into Layer::mVariables
+};
+
+class CSSVariableValues::Layer final
+{
+public:
+  explicit Layer(Layer* aParent)
+    : mRefCnt(0)
+    , mParent(aParent)
+    , mDepth(aParent ? aParent->mDepth + 1 : 1)
+  {}
+
+  void AddRef() { ++mRefCnt; }
+  void Release()
+  {
+    if (--mRefCnt == 0) {
+      delete this;
+    }
+  }
+  // Referenced by more than one object or by a layer on top of it.
+  bool IsShared() const { return mRefCnt > 1; }
+
+  // Sets aName in this layer (the caller makes sure it may change it).
+  void Set(const Key& aKey, const nsAString& aName, const nsString& aValue,
+           nsCSSTokenSerializationType aFirstToken,
+           nsCSSTokenSerializationType aLastToken, bool aRemoved)
+  {
+    NameEntry* entry = mIDs.GetEntry(aKey);
+    if (!entry) {
+      entry = mIDs.PutEntry(aKey);
+      entry->mIndex = mVariables.Length();
+      mVariables.AppendElement(Variable(aName, aValue, aFirstToken, aLastToken));
+    }
+    Variable& v = mVariables[entry->mIndex];
+    v.mValue = aValue;
+    v.mFirstToken = aFirstToken;
+    v.mLastToken = aLastToken;
+    v.mRemoved = aRemoved;
+  }
+
+  uint32_t mRefCnt;
+  RefPtr<Layer> mParent;
+  uint32_t mDepth;
+  nsTHashtable<NameEntry> mIDs;
+  nsTArray<Variable> mVariables;
+
+private:
+  ~Layer() {}
+};
+
 CSSVariableValues::CSSVariableValues()
+  : mMergedValid(false)
 {
   MOZ_COUNT_CTOR(CSSVariableValues);
 }
 
 CSSVariableValues::CSSVariableValues(const CSSVariableValues& aOther)
+  : mLayer(aOther.mLayer)
+  , mMergedValid(false)
 {
   MOZ_COUNT_CTOR(CSSVariableValues);
-  CopyVariablesFrom(aOther);
 }
 
-#ifdef DEBUG
 CSSVariableValues::~CSSVariableValues()
 {
   MOZ_COUNT_DTOR(CSSVariableValues);
 }
-#endif
 
 CSSVariableValues&
 CSSVariableValues::operator=(const CSSVariableValues& aOther)
@@ -36,48 +133,159 @@ CSSVariableValues::operator=(const CSSVariableValues& aOther)
     return *this;
   }
 
-  mVariableIDs.Clear();
-  mVariables.Clear();
-  CopyVariablesFrom(aOther);
+  mLayer = aOther.mLayer;
+  mMergedValid = false;
+  mMerged.Clear();
   return *this;
+}
+
+const CSSVariableValues::Variable*
+CSSVariableValues::Find(const nsAString& aName) const
+{
+  if (!mLayer) {
+    return nullptr;
+  }
+  Key key(aName);
+  for (const Layer* layer = mLayer; layer; layer = layer->mParent) {
+    NameEntry* entry = layer->mIDs.GetEntry(key);
+    if (entry) {
+      const Variable& v = layer->mVariables[entry->mIndex];
+      return v.mRemoved ? nullptr : &v;
+    }
+  }
+  return nullptr;
+}
+
+CSSVariableValues::Layer*
+CSSVariableValues::NewFlattenedLayer() const
+{
+  const nsTArray<const Variable*>& merged = Merged();
+  Layer* layer = new Layer(nullptr);
+  for (size_t i = 0, n = merged.Length(); i < n; i++) {
+    const Variable* v = merged[i];
+    layer->Set(Key(v->mVariableName), v->mVariableName, v->mValue,
+               v->mFirstToken, v->mLastToken, false);
+  }
+  return layer;
+}
+
+CSSVariableValues::Layer*
+CSSVariableValues::MutableTop()
+{
+  if (!mLayer) {
+    mLayer = new Layer(nullptr);
+  } else if (mLayer->IsShared()) {
+    if (mLayer->mDepth >= kMaxLayerDepth) {
+      RefPtr<Layer> flat = NewFlattenedLayer();
+      mLayer = flat;
+    } else {
+      RefPtr<Layer> top = new Layer(mLayer);
+      mLayer = top;
+    }
+  }
+  mMergedValid = false;
+  mMerged.Clear();
+  return mLayer;
+}
+
+const nsTArray<const CSSVariableValues::Variable*>&
+CSSVariableValues::Merged() const
+{
+  if (mMergedValid) {
+    return mMerged;
+  }
+  mMerged.Clear();
+  AutoTArray<const Layer*, kMaxLayerDepth + 1> chain;
+  for (const Layer* layer = mLayer; layer; layer = layer->mParent) {
+    chain.AppendElement(layer);
+  }
+  // Lower layers first; a higher layer replaces a variable in place, so
+  // indexes stay as they were when variables were added one by one.
+  nsTHashtable<NameEntry> positions;
+  for (size_t c = chain.Length(); c-- > 0; ) {
+    const Layer* layer = chain[c];
+    for (size_t i = 0, n = layer->mVariables.Length(); i < n; i++) {
+      const Variable* v = &layer->mVariables[i];
+      Key key(v->mVariableName);
+      NameEntry* entry = positions.GetEntry(key);
+      if (entry) {
+        mMerged[entry->mIndex] = v;
+      } else {
+        entry = positions.PutEntry(key);
+        entry->mIndex = mMerged.Length();
+        mMerged.AppendElement(v);
+      }
+    }
+  }
+  size_t kept = 0;
+  for (size_t i = 0, n = mMerged.Length(); i < n; i++) {
+    if (!mMerged[i]->mRemoved) {
+      mMerged[kept++] = mMerged[i];
+    }
+  }
+  mMerged.SetLength(kept);
+  mMergedValid = true;
+  return mMerged;
+}
+
+bool
+CSSVariableValues::TopVariablesMatch(const CSSVariableValues& aOther) const
+{
+  const nsTArray<Variable>& top = mLayer->mVariables;
+  for (size_t i = 0, n = top.Length(); i < n; i++) {
+    const Variable* mine = top[i].mRemoved ? nullptr : &top[i];
+    const Variable* theirs = aOther.Find(top[i].mVariableName);
+    if (!mine != !theirs) {
+      return false;
+    }
+    if (mine && !mine->mValue.Equals(theirs->mValue)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool
 CSSVariableValues::operator==(const CSSVariableValues& aOther) const
 {
-  if (mVariables.Length() != aOther.mVariables.Length()) {
+  if (mLayer == aOther.mLayer) {
+    return true;
+  }
+
+  // Two changed copies of the same variables can only differ in what their
+  // own top layers set.
+  if (mLayer && aOther.mLayer && mLayer->mParent &&
+      mLayer->mParent == aOther.mLayer->mParent) {
+    return TopVariablesMatch(aOther) && aOther.TopVariablesMatch(*this);
+  }
+
+  const nsTArray<const Variable*>& mine = Merged();
+  if (mine.Length() != aOther.Merged().Length()) {
     return false;
   }
-
-  for (size_t thisIndex = 0; thisIndex < mVariables.Length(); ++thisIndex) {
-    size_t otherIndex;
-    if (!aOther.mVariableIDs.Get(mVariables[thisIndex].mVariableName,
-                                 &otherIndex)) {
-      return false;
-    }
-    const nsString& otherValue = aOther.mVariables[otherIndex].mValue;
-    if (!mVariables[thisIndex].mValue.Equals(otherValue)) {
+  for (size_t i = 0, n = mine.Length(); i < n; i++) {
+    const Variable* theirs = aOther.Find(mine[i]->mVariableName);
+    if (!theirs || !mine[i]->mValue.Equals(theirs->mValue)) {
       return false;
     }
   }
-
   return true;
 }
 
 size_t
 CSSVariableValues::Count() const
 {
-  return mVariables.Length();
+  return Merged().Length();
 }
 
 bool
 CSSVariableValues::Get(const nsAString& aName, nsString& aValue) const
 {
-  size_t id;
-  if (!mVariableIDs.Get(aName, &id)) {
+  const Variable* v = Find(aName);
+  if (!v) {
     return false;
   }
-  aValue = mVariables[id].mValue;
+  aValue = v->mValue;
   return true;
 }
 
@@ -87,20 +295,20 @@ CSSVariableValues::Get(const nsAString& aName,
                        nsCSSTokenSerializationType& aFirstToken,
                        nsCSSTokenSerializationType& aLastToken) const
 {
-  size_t id;
-  if (!mVariableIDs.Get(aName, &id)) {
+  const Variable* v = Find(aName);
+  if (!v) {
     return false;
   }
-  aValue = mVariables[id].mValue;
-  aFirstToken = mVariables[id].mFirstToken;
-  aLastToken = mVariables[id].mLastToken;
+  aValue = v->mValue;
+  aFirstToken = v->mFirstToken;
+  aLastToken = v->mLastToken;
   return true;
 }
 
 void
 CSSVariableValues::GetVariableAt(size_t aIndex, nsAString& aName) const
 {
-  aName = mVariables[aIndex].mVariableName;
+  aName = Merged()[aIndex]->mVariableName;
 }
 
 void
@@ -109,52 +317,39 @@ CSSVariableValues::Put(const nsAString& aName,
                        nsCSSTokenSerializationType aFirstToken,
                        nsCSSTokenSerializationType aLastToken)
 {
-  size_t id;
-  if (mVariableIDs.Get(aName, &id)) {
-    mVariables[id].mValue = aValue;
-    mVariables[id].mFirstToken = aFirstToken;
-    mVariables[id].mLastToken = aLastToken;
-  } else {
-    id = mVariables.Length();
-    mVariableIDs.Put(aName, id);
-    mVariables.AppendElement(Variable(aName, aValue, aFirstToken, aLastToken));
+  const Variable* old = Find(aName);
+  if (old && old->mFirstToken == aFirstToken &&
+      old->mLastToken == aLastToken && old->mValue.Equals(aValue)) {
+    // Unchanged: keep sharing the layers.
+    return;
   }
+  // Copy the name first: aName may live in a layer that MutableTop() drops.
+  nsString name(aName);
+  Layer* top = MutableTop();
+  top->Set(Key(name), name, aValue, aFirstToken, aLastToken, false);
 }
 
 void
 CSSVariableValues::Remove(const nsAString& aName)
 {
-  size_t id;
-  if (!mVariableIDs.Get(aName, &id)) {
+  if (!Find(aName)) {
     return;
   }
-
-  mVariables.RemoveElementAt(id);
-  mVariableIDs.Clear();
-  for (size_t i = 0, n = mVariables.Length(); i < n; i++) {
-    mVariableIDs.Put(mVariables[i].mVariableName, i);
-  }
-}
-
-void
-CSSVariableValues::CopyVariablesFrom(const CSSVariableValues& aOther)
-{
-  for (size_t i = 0, n = aOther.mVariables.Length(); i < n; i++) {
-    Put(aOther.mVariables[i].mVariableName,
-        aOther.mVariables[i].mValue,
-        aOther.mVariables[i].mFirstToken,
-        aOther.mVariables[i].mLastToken);
-  }
+  nsString name(aName);
+  Layer* top = MutableTop();
+  top->Set(Key(name), name, nsString(), eCSSTokenSerialization_Nothing,
+           eCSSTokenSerialization_Nothing, true);
 }
 
 void
 CSSVariableValues::AddVariablesToResolver(CSSVariableResolver* aResolver) const
 {
-  for (size_t i = 0, n = mVariables.Length(); i < n; i++) {
-    aResolver->Put(mVariables[i].mVariableName,
-                   mVariables[i].mValue,
-                   mVariables[i].mFirstToken,
-                   mVariables[i].mLastToken,
+  const nsTArray<const Variable*>& merged = Merged();
+  for (size_t i = 0, n = merged.Length(); i < n; i++) {
+    aResolver->Put(merged[i]->mVariableName,
+                   merged[i]->mValue,
+                   merged[i]->mFirstToken,
+                   merged[i]->mLastToken,
                    true);
   }
 }

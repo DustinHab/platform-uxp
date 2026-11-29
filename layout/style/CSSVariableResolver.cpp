@@ -17,41 +17,41 @@
 namespace mozilla {
 
 /**
- * Data used by the EnumerateVariableReferences callback.  Reset must be called
- * on it before it is used.
+ * Data used by the EnumerateVariableReferences callback for one variable:
+ * collects the IDs of the variables it references (each once).
  */
 class EnumerateVariableReferencesData
 {
 public:
-  explicit EnumerateVariableReferencesData(CSSVariableResolver& aResolver)
+  EnumerateVariableReferencesData(CSSVariableResolver& aResolver, size_t aID,
+                                  nsTArray<size_t>& aReferences)
     : mResolver(aResolver)
-    , mReferences(MakeUnique<bool[]>(aResolver.mVariables.Length()))
+    , mID(aID)
+    , mReferences(aReferences)
+    , mReferencesSelf(false)
+    , mReferencesNonExistentVariable(false)
   {
-  }
-
-  /**
-   * Resets the data so that it can be passed to another call of
-   * EnumerateVariableReferences for a different variable.
-   */
-  void Reset()
-  {
-    PodZero(mReferences.get(), mResolver.mVariables.Length());
-    mReferencesNonExistentVariable = false;
   }
 
   void RecordVariableReference(const nsAString& aVariableName)
   {
     size_t id;
-    if (mResolver.mVariableIDs.Get(aVariableName, &id)) {
-      mReferences[id] = true;
-    } else {
+    if (!mResolver.mVariableIDs.Get(aVariableName, &id) &&
+        !mResolver.AddReferencedInheritedVariable(aVariableName, &id)) {
       mReferencesNonExistentVariable = true;
+      return;
+    }
+    if (id == mID) {
+      mReferencesSelf = true;
+    }
+    if (!mReferences.Contains(id)) {
+      mReferences.AppendElement(id);
     }
   }
 
-  bool HasReferenceToVariable(size_t aID) const
+  bool ReferencesSelf() const
   {
-    return mReferences[aID];
+    return mReferencesSelf;
   }
 
   bool ReferencesNonExistentVariable() const
@@ -62,14 +62,17 @@ public:
 private:
   CSSVariableResolver& mResolver;
 
-  // Array of booleans, where each index is a variable ID.  If an element is
-  // true, it indicates that the variable we have called
-  // EnumerateVariableReferences for has a reference to the variable with
-  // that ID.
-  const UniquePtr<bool[]> mReferences;
+  // The variable we have called EnumerateVariableReferences for.
+  size_t mID;
 
-  // Whether the variable we have called EnumerateVariableReferences for
-  // references a variable that does not exist in the resolver.
+  // IDs of the variables it references.
+  nsTArray<size_t>& mReferences;
+
+  // Whether it references itself.
+  bool mReferencesSelf;
+
+  // Whether it references a variable that exists neither in the resolver
+  // nor among the inherited variables.
   bool mReferencesNonExistentVariable;
 };
 
@@ -124,7 +127,9 @@ CSSVariableResolver::RemoveCycles(size_t v)
 void
 CSSVariableResolver::ResolveVariable(size_t aID)
 {
-  if (mVariables[aID].mValue.IsEmpty() || mVariables[aID].mWasInherited) {
+  if (mVariables[aID].mWasInherited && mLazyInherited) {
+    // Already in the output, which started out as the inherited variables.
+  } else if (mVariables[aID].mValue.IsEmpty() || mVariables[aID].mWasInherited) {
     // The variable is invalid or was inherited.   We can just copy the value
     // and its first/last token information across.
     mOutput->Put(mVariables[aID].mVariableName,
@@ -171,32 +176,38 @@ CSSVariableResolver::Resolve(const CSSVariableValues* aInherited,
   MOZ_ASSERT(aInherited);
   MOZ_ASSERT(aSpecified);
 
-  aInherited->AddVariablesToResolver(this);
+  // Usually mOutput starts out as a copy of the inherited variables (or is
+  // the very same object, for the root). Then only the specified variables
+  // and the inherited ones they reference need to go through the resolver;
+  // all other inherited variables are already in the output. Otherwise
+  // (revert-layer fallbacks) every inherited variable is added as before.
+  if (mOutput == aInherited || mOutput->SharesVariablesWith(*aInherited)) {
+    mLazyInherited = aInherited;
+  } else {
+    aInherited->AddVariablesToResolver(this);
+  }
   aSpecified->AddVariablesToResolver(this);
 
   // First we look at each variable's value and record which other variables
   // it references.
   size_t n = mVariables.Length();
   mReferences.SetLength(n);
-  EnumerateVariableReferencesData data(*this);
   for (size_t id = 0; id < n; id++) {
-    data.Reset();
     if (!mVariables[id].mWasInherited &&
         !mVariables[id].mValue.IsEmpty()) {
-      if (mParser.EnumerateVariableReferences(mVariables[id].mValue,
+      nsTArray<size_t> references;
+      EnumerateVariableReferencesData data(*this, id, references);
+      // A copy (sharing the buffer): recording references may add inherited
+      // variables and move mVariables.
+      nsString value(mVariables[id].mValue);
+      if (mParser.EnumerateVariableReferences(value,
                                               RecordVariableReference,
                                               &data)) {
-        // Convert the boolean array of dependencies in |data| to a list
-        // of dependencies.
-        for (size_t i = 0; i < n; i++) {
-          if (data.HasReferenceToVariable(i)) {
-            mReferences[id].AppendElement(i);
-          }
-        }
+        mReferences[id].SwapElements(references);
         // If a variable references itself, it is invalid.  (RemoveCycles
         // does not check for cycles consisting of a single variable, so we
         // check here.)
-        if (data.HasReferenceToVariable(id)) {
+        if (data.ReferencesSelf()) {
           mVariables[id].mValue.Truncate();
         }
         // Also record whether it referenced any variables that don't exist
@@ -211,6 +222,11 @@ CSSVariableResolver::Resolve(const CSSVariableValues* aInherited,
       }
     }
   }
+
+  // Inherited variables added while recording references have been resolved
+  // already and reference nothing.
+  n = mVariables.Length();
+  mReferences.SetLength(n);
 
   // Next we remove any cycles in variable references using Tarjan's strongly
   // connected components finding algorithm, setting variables in cycles to
@@ -234,6 +250,23 @@ CSSVariableResolver::Resolve(const CSSVariableValues* aInherited,
 #ifdef DEBUG
   mResolved = true;
 #endif
+}
+
+bool
+CSSVariableResolver::AddReferencedInheritedVariable(const nsAString& aVariableName,
+                                                    size_t* aID)
+{
+  if (!mLazyInherited) {
+    return false;
+  }
+  nsString value;
+  nsCSSTokenSerializationType firstToken, lastToken;
+  if (!mLazyInherited->Get(aVariableName, value, firstToken, lastToken)) {
+    return false;
+  }
+  Put(aVariableName, value, firstToken, lastToken, true);
+  *aID = mVariables.Length() - 1;
+  return true;
 }
 
 void

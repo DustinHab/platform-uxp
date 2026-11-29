@@ -33,6 +33,7 @@ public:
    */
   explicit CSSVariableResolver(CSSVariableValues* aOutput)
     : mOutput(aOutput)
+    , mLazyInherited(nullptr)
 #ifdef DEBUG
     , mResolved(false)
 #endif
@@ -111,6 +112,12 @@ private:
   void RemoveCycles(size_t aID);
   void ResolveVariable(size_t aID);
 
+  // When only referenced inherited variables are added to the resolver:
+  // adds aVariableName from mLazyInherited and returns its ID in aID, or
+  // returns false if there is no such inherited variable.
+  bool AddReferencedInheritedVariable(const nsAString& aVariableName,
+                                      size_t* aID);
+
   // A mapping of variable names to an ID that indexes into mVariables
   // and mReferences.
   nsDataHashtable<nsStringHashKey, size_t> mVariableIDs;
@@ -135,6 +142,11 @@ private:
 
   // The object to output the resolved variables into.
   CSSVariableValues* mOutput;
+
+  // The inherited variables, if mOutput already holds them when Resolve
+  // starts (it is a copy of them); then only the specified variables and the
+  // inherited ones they reference go through the resolver.
+  const CSSVariableValues* mLazyInherited;
 
 #ifdef DEBUG
   // Whether Resolve has been called.
