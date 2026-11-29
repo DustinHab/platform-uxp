@@ -21,6 +21,10 @@
 #include "nsCategoryManagerUtils.h"
 #include "nsIPrefService.h"
 #include "nsIPrefBranch.h"
+#ifdef NATIVE_SITE_USER_AGENTS
+#include "mozilla/Preferences.h"
+#include "nsMemory.h"
+#endif
 #include "nsIPrefLocalizedString.h"
 #include "nsISocketProviderService.h"
 #include "nsISocketProvider.h"
@@ -440,13 +444,102 @@ nsHttpHandler::InitConnectionMgr()
     return rv;
 }
 
+#ifdef NATIVE_SITE_USER_AGENTS
+void
+nsHttpHandler::BuildSiteUserAgents()
+{
+    MOZ_ASSERT(NS_IsMainThread());
+    static const char kPrefix[] = "general.useragent.override.";
+
+    mSiteUserAgentsDirty = false;
+    mSiteUserAgents.Clear();
+    nsIPrefBranch *prefs = Preferences::GetRootBranch();
+    if (!prefs ||
+        !Preferences::GetBool("general.useragent.site_specific_overrides", false)) {
+        return;
+    }
+    uint32_t count = 0;
+    char **names = nullptr;
+    if (NS_FAILED(prefs->GetChildList(kPrefix, &count, &names))) {
+        return;
+    }
+    // %OS_SLICE% as UserAgentOverrides.jsm builds it.
+    nsAutoCString osSlice;
+    if (!mPlatform.IsEmpty()) {
+        osSlice.Assign(mPlatform);
+        osSlice.AppendLiteral("; ");
+    }
+    osSlice.Append(mOscpu);
+    osSlice.Append(';');
+    bool regExpOverride = false;
+    for (uint32_t i = 0; i < count; i++) {
+        nsAdoptingCString value = Preferences::GetCString(names[i]);
+        if (!value) {
+            continue;
+        }
+        if (value.FindChar('#') != kNotFound) {
+            // "search#replace" is a regular expression; leave all overrides
+            // to UserAgentOverrides.jsm, which observes requests in that case.
+            regExpOverride = true;
+            break;
+        }
+        nsAutoCString userAgent(value);
+        userAgent.ReplaceSubstring(NS_LITERAL_CSTRING("%OS_SLICE%"), osSlice);
+        if (!userAgent.Equals(UserAgent())) {
+            mSiteUserAgents.Put(nsDependentCString(names[i] + sizeof(kPrefix) - 1),
+                                userAgent);
+        }
+    }
+    NS_FREE_XPCOM_ALLOCATED_POINTER_ARRAY(count, names);
+    if (regExpOverride) {
+        mSiteUserAgents.Clear();
+    }
+    LOG(("nsHttpHandler: %u site specific user agents\n", mSiteUserAgents.Count()));
+}
+
+bool
+nsHttpHandler::SiteUserAgent(const nsACString &aHost, nsACString &aUserAgent)
+{
+    MOZ_ASSERT(NS_IsMainThread());
+    if (mSiteUserAgentsDirty) {
+        BuildSiteUserAgents();
+    }
+    if (!mSiteUserAgents.Count()) {
+        return false;
+    }
+    nsAutoCString host(aHost);
+    nsCString userAgent;
+    while (!host.IsEmpty()) {
+        if (mSiteUserAgents.Get(host, &userAgent)) {
+            aUserAgent = userAgent;
+            return true;
+        }
+        int32_t dot = host.FindChar('.');
+        if (dot == kNotFound) {
+            break;
+        }
+        host.Cut(0, dot + 1);
+    }
+    return false;
+}
+#endif
+
 nsresult
 nsHttpHandler::AddStandardRequestHeaders(nsHttpRequestHead *request,
-                                         nsContentPolicyType aContentPolicyType)
+                                         nsContentPolicyType aContentPolicyType,
+                                         const nsACString &aHost)
 {
     nsresult rv;
 
     // Add the "User-Agent" header
+#ifdef NATIVE_SITE_USER_AGENTS
+    nsAutoCString siteUserAgent;
+    if (!aHost.IsEmpty() && NS_IsMainThread() &&
+        SiteUserAgent(aHost, siteUserAgent)) {
+        rv = request->SetHeader(nsHttp::User_Agent, siteUserAgent,
+                                false, nsHttpHeaderArray::eVarietyRequestDefault);
+    } else
+#endif
     rv = request->SetHeader(nsHttp::User_Agent, UserAgent(),
                             false, nsHttpHeaderArray::eVarietyRequestDefault);
     if (NS_FAILED(rv)) return rv;
@@ -968,6 +1061,15 @@ nsHttpHandler::PrefsChanged(nsIPrefBranch *prefs, const char *pref)
 
         mUserAgentIsDirty = true;
     }
+
+#ifdef NATIVE_SITE_USER_AGENTS
+    // Site specific overrides, %OS_SLICE% and the default user agent they
+    // are compared with all hang on these branches.
+    if (MULTI_PREF_CHANGED(GENERAL_UA_PREF_PREFIX) ||
+        MULTI_PREF_CHANGED(HTTP_PREF_PREFIX UA_PREF_PREFIX)) {
+        mSiteUserAgentsDirty = true;
+    }
+#endif
 
     // general.useragent.override
     if (PREF_CHANGED(UA_PREF("global_override"))) {

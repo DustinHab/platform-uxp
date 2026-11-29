@@ -17,6 +17,15 @@
 
 #include "nsIContentPolicy.h"
 #include "nsIHttpProtocolHandler.h"
+
+#if defined(__ppc__) || defined(__powerpc__)
+// Site specific user agent overrides are applied in C++ on PowerPC. With
+// UserAgentOverrides.jsm observing http-on-modify-request, every request cost
+// a G4 several milliseconds of JS (each channel wrapped for one QueryInterface).
+#define NATIVE_SITE_USER_AGENTS 1
+#include "nsDataHashtable.h"
+#include "nsHashKeys.h"
+#endif
 #include "nsIObserver.h"
 #include "nsISpeculativeConnect.h"
 
@@ -78,12 +87,18 @@ public:
     nsHttpHandler();
 
     nsresult Init();
-    nsresult AddStandardRequestHeaders(nsHttpRequestHead *, nsContentPolicyType aContentPolicyType);
+    nsresult AddStandardRequestHeaders(nsHttpRequestHead *, nsContentPolicyType aContentPolicyType,
+                                       const nsACString &aHost);
     nsresult AddConnectionHeader(nsHttpRequestHead *,
                                  uint32_t capabilities);
     bool     IsAcceptableEncoding(const char *encoding);
 
     const nsAFlatCString &UserAgent();
+#ifdef NATIVE_SITE_USER_AGENTS
+    // The general.useragent.override.<domain> value for aHost or its nearest
+    // parent domain, as UserAgentOverrides.jsm would apply it.
+    bool SiteUserAgent(const nsACString &aHost, nsACString &aUserAgent);
+#endif
 
     nsHttpVersion  HttpVersion()             { return mHttpVersion; }
     nsHttpVersion  ProxyHttpVersion()        { return mProxyHttpVersion; }
@@ -505,6 +520,11 @@ private:
     nsCString      mUserAgent;
     nsXPIDLCString mUserAgentOverride;
     bool           mUserAgentIsDirty; // true if mUserAgent should be rebuilt
+#ifdef NATIVE_SITE_USER_AGENTS
+    void BuildSiteUserAgents();
+    nsDataHashtable<nsCStringHashKey, nsCString> mSiteUserAgents;
+    bool           mSiteUserAgentsDirty = true;
+#endif
     bool           mAcceptLanguagesIsDirty;
 
 

@@ -47,6 +47,31 @@ var gOverrideFunctions = [
 ];
 var gBuiltUAs = new Map;
 var gOSSlice;
+// PowerPC builds apply plain site specific overrides in nsHttpHandler, so the
+// http-on-modify-request observer (several milliseconds of JS per request on
+// a G4) is only needed for what C++ leaves out: "search#replace" overrides,
+// dynamic updates and complex overrides.
+const NATIVE_OVERRIDES = Services.appinfo.XPCOMABI.startsWith("ppc");
+var gHasRegExpOverride = false;
+var gObserving = false;
+
+function updateObserver() {
+  let needed = !NATIVE_OVERRIDES || gHasRegExpOverride || !!gUpdatedOverrides ||
+               gOverrideFunctions.length > 1;
+  if (needed == gObserving) {
+    return;
+  }
+  try {
+    if (needed) {
+      Services.obs.addObserver(HTTP_on_modify_request, "http-on-modify-request", false);
+    } else {
+      Services.obs.removeObserver(HTTP_on_modify_request, "http-on-modify-request");
+    }
+    gObserving = needed;
+  } catch (x) {
+    // The http-on-modify-request notification is disallowed in content processes.
+  }
+}
 
 this.UserAgentOverrides = {
   init: function uao_init() {
@@ -65,12 +90,6 @@ this.UserAgentOverrides = {
 
     ppmm.addMessageListener(OVERRIDE_MESSAGE, this);
     Services.prefs.addObserver(PREF_OVERRIDES_ENABLED, buildOverrides, false);
-
-    try {
-      Services.obs.addObserver(HTTP_on_modify_request, "http-on-modify-request", false);
-    } catch (x) {
-      // The http-on-modify-request notification is disallowed in content processes.
-    }
 
     UserAgentUpdates.init(function(overrides) {
       if (overrides == gOldDynOverrides) {
@@ -94,6 +113,7 @@ this.UserAgentOverrides = {
   addComplexOverride: function uao_addComplexOverride(callback) {
     // Add to front of array so complex overrides have precedence
     gOverrideFunctions.unshift(callback);
+    updateObserver();
   },
 
   getOverrideForURI: function uao_getOverrideForURI(aURI) {
@@ -143,7 +163,10 @@ this.UserAgentOverrides = {
 
     Services.prefs.removeObserver(PREF_OVERRIDES_ENABLED, buildOverrides);
 
-    Services.obs.removeObserver(HTTP_on_modify_request, "http-on-modify-request");
+    if (gObserving) {
+      Services.obs.removeObserver(HTTP_on_modify_request, "http-on-modify-request");
+      gObserving = false;
+    }
   },
 
   receiveMessage: function(aMessage) {
@@ -177,9 +200,12 @@ function getUserAgentFromOverride(override)
 function buildOverrides() {
   gOverrides.clear();
   gOverrideForHostCache.clear();
+  gHasRegExpOverride = false;
 
-  if (!Services.prefs.getBoolPref(PREF_OVERRIDES_ENABLED))
+  if (!Services.prefs.getBoolPref(PREF_OVERRIDES_ENABLED)) {
+    updateObserver();
     return;
+  }
 
   let domains = gPrefBranch.getChildList("");
 
@@ -192,6 +218,9 @@ function buildOverrides() {
       // Here we selected domains that are not dynamically overridden
       // or have a user-set override.
       let override = gPrefBranch.getCharPref(domain);
+      if (override.indexOf("#") != -1) {
+        gHasRegExpOverride = true;
+      }
       let userAgent = getUserAgentFromOverride(override);
 
       if (userAgent != DEFAULT_UA) {
@@ -199,6 +228,7 @@ function buildOverrides() {
       }
     }
   }
+  updateObserver();
 }
 
 function HTTP_on_modify_request(aSubject, aTopic, aData) {
