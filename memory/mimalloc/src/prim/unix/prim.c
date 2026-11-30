@@ -702,6 +702,27 @@ mi_msecs_t _mi_prim_clock_now(void) {
   return ((mi_msecs_t)t.tv_sec * 1000) + ((mi_msecs_t)t.tv_nsec / 1000000);
 }
 
+#elif defined(__APPLE__)
+
+// Mac OS X before 10.12 has no clock_gettime, and clock() is the process's
+// CPU time, read with a getrusage system call: expensive for a clock that is
+// read whenever freed pages may need purging. mach_absolute_time is read from
+// the time base register (commpage) and counts real time.
+#include <mach/mach_time.h>
+
+mi_msecs_t _mi_prim_clock_now(void) {
+  static double ms_per_tick;  // 0 until first use; races only redo the same
+  if (ms_per_tick == 0) {
+    mach_timebase_info_data_t tb;
+    if (mach_timebase_info(&tb) != KERN_SUCCESS || tb.denom == 0) {
+      tb.numer = 1;
+      tb.denom = 1;
+    }
+    ms_per_tick = (double)tb.numer / (double)tb.denom / 1000000.0;
+  }
+  return (mi_msecs_t)((double)mach_absolute_time() * ms_per_tick);
+}
+
 #else
 
 // low resolution timer
