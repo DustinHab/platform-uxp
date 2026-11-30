@@ -345,11 +345,10 @@ cairo_quartz_font_face_create_for_cgfont (CGFontRef font)
 
     font_face->cgFont = CGFontRetain (font);
 
-    if (CTFontCreateWithGraphicsFontPtr) {
-        font_face->ctFont = CTFontCreateWithGraphicsFontPtr (font, 1.0, NULL, NULL);
-    } else {
-        font_face->ctFont = NULL;
-    }
+    /* Created when first needed (only for CTFontDrawGlyphs, 10.7 and later):
+     * creating a CTFont from a CGFont is expensive on older systems, and a
+     * font face is created for every font size used. */
+    font_face->ctFont = NULL;
 
     _cairo_font_face_init (&font_face->base, &_cairo_quartz_font_face_backend);
 
@@ -781,6 +780,9 @@ CTFontRef
 _cairo_quartz_scaled_font_get_ct_font_ref (cairo_scaled_font_t *abstract_font)
 {
     cairo_quartz_font_face_t *ffont = _cairo_quartz_scaled_to_face(abstract_font);
+
+    if (!ffont->ctFont && CTFontCreateWithGraphicsFontPtr)
+        ffont->ctFont = CTFontCreateWithGraphicsFontPtr (ffont->cgFont, 1.0, NULL, NULL);
 
     return ffont->ctFont;
 }
