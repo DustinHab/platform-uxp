@@ -257,6 +257,41 @@ CSSVariableValues::TopVariablesMatch(const CSSVariableValues& aOther) const
   return true;
 }
 
+CSSVariableValues::Layer*
+CSSVariableValues::sEqualLayers[2 * CSSVariableValues::kEqualPairs];
+uint32_t CSSVariableValues::sNextEqualPair;
+
+/* static */ bool
+CSSVariableValues::KnownEqual(const Layer* aA, const Layer* aB)
+{
+  for (uint32_t i = 0; i < 2 * kEqualPairs; i += 2) {
+    if ((sEqualLayers[i] == aA && sEqualLayers[i + 1] == aB) ||
+        (sEqualLayers[i] == aB && sEqualLayers[i + 1] == aA)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* static */ void
+CSSVariableValues::RememberEqual(Layer* aA, Layer* aB)
+{
+  uint32_t i = 2 * sNextEqualPair;
+  sNextEqualPair = (sNextEqualPair + 1) % kEqualPairs;
+  aA->AddRef();
+  aB->AddRef();
+  Layer* oldA = sEqualLayers[i];
+  Layer* oldB = sEqualLayers[i + 1];
+  sEqualLayers[i] = aA;
+  sEqualLayers[i + 1] = aB;
+  if (oldA) {
+    oldA->Release();
+  }
+  if (oldB) {
+    oldB->Release();
+  }
+}
+
 bool
 CSSVariableValues::operator==(const CSSVariableValues& aOther) const
 {
@@ -264,11 +299,22 @@ CSSVariableValues::operator==(const CSSVariableValues& aOther) const
     return true;
   }
 
-  // Two changed copies of the same variables can only differ in what their
-  // own top layers set.
-  if (mLayer && aOther.mLayer && mLayer->mParent &&
-      mLayer->mParent == aOther.mLayer->mParent) {
-    return TopVariablesMatch(aOther) && aOther.TopVariablesMatch(*this);
+  if (mLayer && aOther.mLayer) {
+    if (KnownEqual(mLayer, aOther.mLayer)) {
+      return true;
+    }
+    // Two changed copies of the same (or of equal) variables can only
+    // differ in what their own top layers set.
+    Layer* parent = mLayer->mParent;
+    Layer* otherParent = aOther.mLayer->mParent;
+    if (parent && otherParent &&
+        (parent == otherParent || KnownEqual(parent, otherParent))) {
+      if (!TopVariablesMatch(aOther) || !aOther.TopVariablesMatch(*this)) {
+        return false;
+      }
+      RememberEqual(mLayer, aOther.mLayer);
+      return true;
+    }
   }
 
   const nsTArray<const Variable*>& mine = Merged();
@@ -280,6 +326,9 @@ CSSVariableValues::operator==(const CSSVariableValues& aOther) const
     if (!theirs || !mine[i]->mValue.Equals(theirs->mValue)) {
       return false;
     }
+  }
+  if (mLayer && aOther.mLayer) {
+    RememberEqual(mLayer, aOther.mLayer);
   }
   return true;
 }

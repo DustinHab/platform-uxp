@@ -122,6 +122,16 @@ public:
   bool SharesVariablesWith(const CSSVariableValues& aOther) const
     { return mLayer == aOther.mLayer; }
 
+  /**
+   * Whether this object and aOther share their variables or were recently
+   * found to hold the same ones (a cheap check; false says nothing).
+   */
+  bool KnownToEqual(const CSSVariableValues& aOther) const
+  {
+    return mLayer == aOther.mLayer ||
+           (mLayer && aOther.mLayer && KnownEqual(mLayer, aOther.mLayer));
+  }
+
 private:
   struct Variable
   {
@@ -171,6 +181,21 @@ private:
    * in aOther.
    */
   bool TopVariablesMatch(const CSSVariableValues& aOther) const;
+
+  /**
+   * Recently compared layers that hold the same visible variables. When an
+   * element's variables are computed again into a new but equal layer, the
+   * old and new variables of every descendant that inherits them get
+   * compared during the restyle; remembering the result keeps that from
+   * costing a walk over all variables for each of them. The pairs hold
+   * references, so their layers can neither change (only unshared layers
+   * change in place) nor be freed and reused.
+   */
+  static bool KnownEqual(const Layer* aA, const Layer* aB);
+  static void RememberEqual(Layer* aA, Layer* aB);
+  static const uint32_t kEqualPairs = 8;
+  static Layer* sEqualLayers[2 * kEqualPairs];
+  static uint32_t sNextEqualPair;
 
   RefPtr<Layer> mLayer;
 };

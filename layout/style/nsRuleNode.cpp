@@ -2299,6 +2299,16 @@ struct nsRuleNode::VariablesCache
         return &mEntries[i].mComputed;
       }
     }
+    // After a restyle computed the parent's variables again, they are new
+    // but usually equal to the old ones (checked while comparing the
+    // parent's styles). The old result then still applies, and reusing it
+    // keeps this element's variables identical to its old ones, which makes
+    // comparing them and its descendants' variables cheap.
+    for (uint32_t i = 0; i < mCount; i++) {
+      if (mEntries[i].mInherited.KnownToEqual(aInherited)) {
+        return &mEntries[i].mComputed;
+      }
+    }
     return nullptr;
   }
 
