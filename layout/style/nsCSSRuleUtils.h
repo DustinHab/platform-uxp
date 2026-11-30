@@ -97,6 +97,21 @@ struct nsCSSRuleUtils
     eHasDependencySiblingAnchorChild = 1 << 2,
   };
 
+  /**
+   * Bits of the nsGkAtoms::structuralSelectorSelf property of a parent: a
+   * structural pseudo-class was matched against a child in the subject
+   * compound of a selector, so only the child's own style depends on its
+   * position (when matched elsewhere, the parent gets the node flag instead,
+   * which restyles subtrees). Read by RestyleManager::RestyleForAppend.
+   */
+  enum StructuralSelf : uintptr_t {
+    // :first-child, :last-child, :only-child (NODE_HAS_EDGE_CHILD_SELECTOR)
+    eStructuralSelfEdge = 1 << 0,
+    // counted from the end: :nth-last-child, :nth-last-of-type,
+    // :last-of-type, :only-of-type (NODE_HAS_SLOW_SELECTOR)
+    eStructuralSelfFromEnd = 1 << 1,
+  };
+
 #ifdef DEBUG
   static bool HasPseudoClassSelectorArgsWithCombinators(
     nsCSSSelector* aSelector);

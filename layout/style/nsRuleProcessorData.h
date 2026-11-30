@@ -451,6 +451,8 @@ struct MOZ_STACK_CLASS TreeMatchContext {
     , mForAssignedSlot(false)
     , mRelativeSelectorAnchor(nullptr)
     , mNonSubjectDepth(0)
+    , mLastStructuralSelfParent(nullptr)
+    , mLastStructuralSelfBits(0)
   {
     if (aMatchVisited != eNeverMatchVisited) {
       nsILoadContext* loadContext = mDocument->GetLoadContext();
@@ -478,6 +480,12 @@ struct MOZ_STACK_CLASS TreeMatchContext {
   // the selector (in nsCSSRuleUtils::SelectorMatchesTree): a :has() there
   // decides the style of other elements than its anchor.
   uint32_t mNonSubjectDepth;
+
+  // The parent last given nsCSSRuleUtils::StructuralSelf bits while
+  // matching, and those bits: siblings are matched one after another, so
+  // this saves looking up the property for each of them.
+  nsINode* mLastStructuralSelfParent;
+  uintptr_t mLastStructuralSelfBits;
 };
 
 struct MOZ_STACK_CLASS RuleProcessorData {

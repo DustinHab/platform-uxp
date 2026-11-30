@@ -506,7 +506,8 @@ RestyleManager::RestyleForAppend(nsIContent* aContainer,
   uint32_t selectorFlags =
     container->GetFlags() & (NODE_ALL_SELECTOR_FLAGS &
                              ~NODE_HAS_SLOW_SELECTOR_LATER_SIBLINGS);
-  if (selectorFlags == 0)
+  uintptr_t structuralSelf = StructuralSelfBits(container);
+  if (selectorFlags == 0 && structuralSelf == 0)
     return;
 
   if (selectorFlags & NODE_HAS_EMPTY_SELECTOR) {
@@ -536,6 +537,21 @@ RestyleManager::RestyleForAppend(nsIContent* aContainer,
     return;
   }
 
+  // Pseudo-classes counted from the end only in subject compounds: every
+  // earlier child has a new position from the end, but only its own style
+  // depends on it, which restyling it re-resolves (descendants are only
+  // revisited if it changed). While a page loads, this used to restyle the
+  // whole container, with all descendants, for every batch of appended nodes.
+  if (structuralSelf & nsCSSRuleUtils::eStructuralSelfFromEnd) {
+    for (nsIContent* cur = container->GetFirstChild();
+         cur != aFirstNewContent;
+         cur = cur->GetNextSibling()) {
+      if (cur->IsElement()) {
+        PostRestyleEvent(cur->AsElement(), eRestyle_Self, nsChangeHint(0));
+      }
+    }
+  }
+
   if (selectorFlags & NODE_HAS_EDGE_CHILD_SELECTOR) {
     // restyle the last element child before this node
     for (nsIContent* cur = aFirstNewContent->GetPreviousSibling();
@@ -546,7 +562,41 @@ RestyleManager::RestyleForAppend(nsIContent* aContainer,
         break;
       }
     }
+  } else if (structuralSelf & nsCSSRuleUtils::eStructuralSelfEdge) {
+    // Same for :last-child and :only-child in subject compounds only.
+    for (nsIContent* cur = aFirstNewContent->GetPreviousSibling();
+         cur;
+         cur = cur->GetPreviousSibling()) {
+      if (cur->IsElement()) {
+        PostRestyleEvent(cur->AsElement(), eRestyle_Self, nsChangeHint(0));
+        break;
+      }
+    }
   }
+}
+
+/* static */ uintptr_t
+RestyleManager::StructuralSelfBits(nsINode* aNode)
+{
+  if (!aNode->HasProperties()) {
+    return 0;
+  }
+  return reinterpret_cast<uintptr_t>(
+    aNode->GetProperty(nsGkAtoms::structuralSelectorSelf));
+}
+
+/* static */ uint32_t
+RestyleManager::StructuralSelfAsFlags(nsINode* aNode)
+{
+  uintptr_t bits = StructuralSelfBits(aNode);
+  uint32_t flags = 0;
+  if (bits & nsCSSRuleUtils::eStructuralSelfEdge) {
+    flags |= NODE_HAS_EDGE_CHILD_SELECTOR;
+  }
+  if (bits & nsCSSRuleUtils::eStructuralSelfFromEnd) {
+    flags |= NODE_HAS_SLOW_SELECTOR;
+  }
+  return flags;
 }
 
 // Needed since we can't use PostRestyleEvent on non-elements (with
@@ -590,8 +640,12 @@ RestyleManager::RestyleForInsertOrChange(nsINode* aContainer,
 
   NS_ASSERTION(!aChild->IsRootOfAnonymousSubtree(),
                "anonymous nodes should not be in child lists");
+  // Insertions treat structural pseudo-classes in subject compounds like
+  // anywhere else.
   uint32_t selectorFlags =
-    container ? (container->GetFlags() & NODE_ALL_SELECTOR_FLAGS) : 0;
+    container ? ((container->GetFlags() & NODE_ALL_SELECTOR_FLAGS) |
+                 StructuralSelfAsFlags(container))
+              : 0;
   if (selectorFlags == 0)
     return;
 
@@ -689,8 +743,12 @@ RestyleManager::ContentRemoved(nsINode* aContainer,
     MOZ_ASSERT(aOldChild->GetProperty(nsGkAtoms::restylableAnonymousNode),
                "anonymous nodes should not be in child lists (bug 439258)");
   }
+  // Removals treat structural pseudo-classes in subject compounds like
+  // anywhere else.
   uint32_t selectorFlags =
-    container ? (container->GetFlags() & NODE_ALL_SELECTOR_FLAGS) : 0;
+    container ? ((container->GetFlags() & NODE_ALL_SELECTOR_FLAGS) |
+                 StructuralSelfAsFlags(container))
+              : 0;
   if (selectorFlags == 0)
     return;
 
