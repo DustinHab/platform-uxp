@@ -444,36 +444,6 @@ AttrMatchesValue(const nsAttrSelector* aAttrSelector,
   }
 }
 
-// Records on aParent that a structural pseudo-class was matched against one
-// of its children: in the subject compound only the child's own style
-// depends on it (nsCSSRuleUtils::StructuralSelf bits), anywhere else the
-// styles of its descendants and siblings may, which aFlag means.
-static void
-MarkStructuralDependency(nsIContent* aParent,
-                         TreeMatchContext& aTreeMatchContext,
-                         uint32_t aFlag,
-                         uintptr_t aSelfBit)
-{
-  if (aTreeMatchContext.mNonSubjectDepth || aParent->HasFlag(aFlag)) {
-    aParent->SetFlags(aFlag);
-    return;
-  }
-  if (aTreeMatchContext.mLastStructuralSelfParent == aParent &&
-      (aTreeMatchContext.mLastStructuralSelfBits & aSelfBit)) {
-    return;
-  }
-  uintptr_t old = aParent->HasProperties()
-    ? reinterpret_cast<uintptr_t>(
-        aParent->GetProperty(nsGkAtoms::structuralSelectorSelf))
-    : 0;
-  if ((old | aSelfBit) != old) {
-    aParent->SetProperty(nsGkAtoms::structuralSelectorSelf,
-                         reinterpret_cast<void*>(old | aSelfBit));
-  }
-  aTreeMatchContext.mLastStructuralSelfParent = aParent;
-  aTreeMatchContext.mLastStructuralSelfBits = old | aSelfBit;
-}
-
 static inline bool
 edgeChildMatches(Element* aElement,
                  TreeMatchContext& aTreeMatchContext,
@@ -482,9 +452,7 @@ edgeChildMatches(Element* aElement,
 {
   nsIContent* parent = aElement->GetParent();
   if (parent && aTreeMatchContext.mForStyling)
-    MarkStructuralDependency(parent, aTreeMatchContext,
-                             NODE_HAS_EDGE_CHILD_SELECTOR,
-                             nsCSSRuleUtils::eStructuralSelfEdge);
+    parent->SetFlags(NODE_HAS_EDGE_CHILD_SELECTOR);
 
   return (!checkFirst || aTreeMatchContext.mNthIndexCache.GetNthIndex(
                            aElement, false, false, true) == 1) &&
@@ -502,9 +470,7 @@ nthChildGenericMatches(Element* aElement,
   nsIContent* parent = aElement->GetParent();
   if (parent && aTreeMatchContext.mForStyling) {
     if (isFromEnd)
-      MarkStructuralDependency(parent, aTreeMatchContext,
-                               NODE_HAS_SLOW_SELECTOR,
-                               nsCSSRuleUtils::eStructuralSelfFromEnd);
+      parent->SetFlags(NODE_HAS_SLOW_SELECTOR);
     else
       parent->SetFlags(NODE_HAS_SLOW_SELECTOR_LATER_SIBLINGS);
   }
@@ -541,9 +507,7 @@ edgeOfTypeMatches(Element* aElement,
   nsIContent* parent = aElement->GetParent();
   if (parent && aTreeMatchContext.mForStyling) {
     if (checkLast)
-      MarkStructuralDependency(parent, aTreeMatchContext,
-                               NODE_HAS_SLOW_SELECTOR,
-                               nsCSSRuleUtils::eStructuralSelfFromEnd);
+      parent->SetFlags(NODE_HAS_SLOW_SELECTOR);
     else
       parent->SetFlags(NODE_HAS_SLOW_SELECTOR_LATER_SIBLINGS);
   }

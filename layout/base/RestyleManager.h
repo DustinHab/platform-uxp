@@ -321,11 +321,6 @@ public:
   // The nsCSSRuleUtils::HasDependency bits of aNode.
   static uintptr_t HasDependencyBits(nsINode* aNode);
 
-  // The nsCSSRuleUtils::StructuralSelf bits of aNode, and the node flags
-  // they stand for when only the subject compound is not enough to know.
-  static uintptr_t StructuralSelfBits(nsINode* aNode);
-  static uint32_t StructuralSelfAsFlags(nsINode* aNode);
-
   // Restyles a :has() anchor as its bits require; returns true for a
   // subtree restyle.
   bool RestyleHasAnchor(mozilla::dom::Element* aAnchor, uintptr_t aBits);
