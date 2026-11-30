@@ -987,6 +987,12 @@ static CTFontRef ctfont_create_exact_copy(CTFontRef baseFont, CGFloat textSize,
 #if !defined(MAC_OS_X_VERSION_10_5) || (MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_X_VERSION_10_5)
     AutoCFRelease<CGFontRef> baseCGFont(CTFontCopyGraphicsFont(baseFont, nullptr));
     return CTFontCreateWithGraphicsFont(baseCGFont, textSize, transform, nullptr);
+#elif defined(__ppc__) || defined(__POWERPC__)
+    // PowerPC Macs run Mac OS X 10.5 at most, where a copy is the very same
+    // font. Creating the font from its CGFont instead builds a new descriptor
+    // and looks up the font's names, which is expensive there, and was done
+    // for every strike.
+    return CTFontCreateCopyWithAttributes(baseFont, textSize, transform, nullptr);
 #else
     AutoCFRelease<CGFontRef> baseCGFont(CTFontCopyGraphicsFont(baseFont, nullptr));
 

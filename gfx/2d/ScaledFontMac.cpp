@@ -15,6 +15,7 @@
 #include "DrawTargetCG.h"
 #include <vector>
 #include <dlfcn.h>
+#include <pthread.h>
 #ifdef MOZ_WIDGET_UIKIT
 #include <CoreFoundation/CoreFoundation.h>
 #endif
@@ -101,18 +102,56 @@ ScaledFontMac::~ScaledFontMac()
 }
 
 #if defined(USE_SKIA) && MOZ_MAC_USE_CORETEXT
+// The typefaces of the last fonts used, by CGFont. Creating the CTFont a
+// typeface is made from is expensive on old Mac OS X (CoreText builds a
+// descriptor and looks up the font's names), and was done for every size of
+// a font, although a typeface does not depend on the size its CTFont has:
+// Skia's scaler contexts make their own CTFont of the size they draw.
+// Entries hold their font and typeface.
+static const size_t kTypefaceCacheSize = 32;
+static struct {
+  CGFontRef mFont;
+  SkTypeface* mTypeface;
+} sTypefaceCache[kTypefaceCacheSize];
+static size_t sTypefaceCacheNext;
+static pthread_mutex_t sTypefaceCacheLock = PTHREAD_MUTEX_INITIALIZER;
+
 SkTypeface* ScaledFontMac::GetSkTypeface()
 {
   if (!mTypeface) {
     if (mCTFont) {
       mTypeface = SkCreateTypefaceFromCTFont(mCTFont);
     } else {
+      pthread_mutex_lock(&sTypefaceCacheLock);
+      for (size_t i = 0; i < kTypefaceCacheSize; i++) {
+        if (sTypefaceCache[i].mFont == mFont) {
+          mTypeface = SkSafeRef(sTypefaceCache[i].mTypeface);
+          break;
+        }
+      }
+      pthread_mutex_unlock(&sTypefaceCacheLock);
+      if (mTypeface) {
+        return mTypeface;
+      }
       CTFontRef fontFace = CTFontCreateWithGraphicsFont(mFont, mSize, nullptr, nullptr);
       if (!fontFace) {
         return nullptr;
       }
       mTypeface = SkCreateTypefaceFromCTFont(fontFace);
       CFRelease(fontFace);
+      if (mTypeface) {
+        pthread_mutex_lock(&sTypefaceCacheLock);
+        CGFontRef oldFont = sTypefaceCache[sTypefaceCacheNext].mFont;
+        SkTypeface* oldTypeface = sTypefaceCache[sTypefaceCacheNext].mTypeface;
+        sTypefaceCache[sTypefaceCacheNext].mFont = CGFontRetain(mFont);
+        sTypefaceCache[sTypefaceCacheNext].mTypeface = SkRef(mTypeface);
+        sTypefaceCacheNext = (sTypefaceCacheNext + 1) % kTypefaceCacheSize;
+        pthread_mutex_unlock(&sTypefaceCacheLock);
+        if (oldFont) {
+          CGFontRelease(oldFont);
+        }
+        SkSafeUnref(oldTypeface);
+      }
     }
   }
   return mTypeface;
