@@ -3400,9 +3400,25 @@ ssl_Poll(PRFileDesc *fd, PRInt16 how_flags, PRInt16 *p_out_flags)
                 }
                 new_flags |= PR_POLL_READ; /* do    select on read. */
             }
+            if (ss->handshakeBegun && !ss->lastWriteBlocked &&
+                ss->ssl3.hs.restartTarget == NULL &&
+                ssl3_ReadAheadPending(ss)) {
+                /* Handshake records read ahead from the socket (for instance
+                ** the ones that followed the certificate, once it has been
+                ** checked) are waiting: continue the handshake now instead
+                ** of waiting for the socket, which may have no more data. */
+                *p_out_flags = how_flags & PR_POLL_RW;
+                return new_flags;
+            }
         }
     } else if ((new_flags & PR_POLL_READ) && (SSL_DataPending(fd) > 0)) {
         *p_out_flags = PR_POLL_READ; /* it's ready already. */
+        return new_flags;
+    } else if ((new_flags & PR_POLL_READ) &&
+               ss->ssl3.hs.restartTarget == NULL &&
+               ssl3_ReadAheadPending(ss)) {
+        /* Records read ahead from the socket are waiting. */
+        *p_out_flags = PR_POLL_READ;
         return new_flags;
     } else if ((ss->lastWriteBlocked) && (how_flags & PR_POLL_READ) &&
                (ss->pendingBuf.len != 0)) { /* write data waiting to be sent */

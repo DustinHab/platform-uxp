@@ -371,6 +371,14 @@ struct sslGatherStr {
     /* tracks whether we've seen a v3-type record before and must reject
      * any further v2-type records. */
     PRBool rejectV2Records;
+
+    /* Bytes read from the socket ahead of the record being gathered (TLS
+    ** only): one recv for up to a full record, or for several small ones,
+    ** instead of one for each record header and one for each record body.
+    ** Like bytes still waiting in the socket, they survive a reset of the
+    ** gather state. */
+    sslBuffer readAhead;
+    unsigned int readAheadOffset;
 };
 
 /* sslGather.state */
@@ -1253,6 +1261,7 @@ extern PRFileDesc *ssl_FindTop(sslSocket *ss);
 /* Gather funcs. */
 extern sslGather *ssl_NewGather(void);
 extern SECStatus ssl3_InitGather(sslGather *gs);
+extern PRBool ssl3_ReadAheadPending(sslSocket *ss);
 extern void ssl3_DestroyGather(sslGather *gs);
 extern SECStatus ssl_GatherRecord1stHandshake(sslSocket *ss);
 

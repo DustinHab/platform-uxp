@@ -46,7 +46,60 @@ ssl3_DestroyGather(sslGather *gs)
         PORT_ZFree(gs->buf.buf, gs->buf.space);
         PORT_Free(gs->inbuf.buf);
         PORT_Free(gs->dtlsPacket.buf);
+        PORT_Free(gs->readAhead.buf);
     }
+}
+
+/* Whether bytes read ahead from the socket wait in the gather buffer. */
+PRBool
+ssl3_ReadAheadPending(sslSocket *ss)
+{
+    PRBool pending;
+
+    ssl_GetRecvBufLock(ss);
+    pending = ss->gs.readAhead.len > ss->gs.readAheadOffset;
+    ssl_ReleaseRecvBufLock(ss);
+    return pending;
+}
+
+#define SSL3_READ_AHEAD_SIZE \
+    (TLS_1_2_MAX_CTEXT_LENGTH + SSL3_RECORD_HEADER_LENGTH)
+
+/* ssl_DefRecv for ssl3_GatherData, reading ahead into gs->readAhead.
+ * ssl_Poll reports a socket with bytes read ahead as ready, so that it does
+ * not wait for more data while records are still buffered here. */
+static int
+ssl3_GatherRecv(sslSocket *ss, sslGather *gs, unsigned char *buf,
+                unsigned int len, int flags)
+{
+    unsigned int avail = gs->readAhead.len - gs->readAheadOffset;
+    int nb;
+
+    if (avail == 0) {
+        if (flags != 0 || len >= SSL3_READ_AHEAD_SIZE ||
+            (gs->readAhead.space < SSL3_READ_AHEAD_SIZE &&
+             sslBuffer_Grow(&gs->readAhead, SSL3_READ_AHEAD_SIZE) !=
+                 SECSuccess)) {
+            return ssl_DefRecv(ss, buf, len, flags);
+        }
+        nb = ssl_DefRecv(ss, gs->readAhead.buf, gs->readAhead.space, 0);
+        if (nb <= 0) {
+            return nb;
+        }
+        gs->readAhead.len = nb;
+        gs->readAheadOffset = 0;
+        avail = nb;
+    }
+    if (len > avail) {
+        len = avail;
+    }
+    PORT_Memcpy(buf, gs->readAhead.buf + gs->readAheadOffset, len);
+    gs->readAheadOffset += len;
+    if (gs->readAheadOffset == gs->readAhead.len) {
+        gs->readAhead.len = 0;
+        gs->readAheadOffset = 0;
+    }
+    return len;
 }
 
 /* Checks whether a given buffer is likely an SSLv3 record header.  */
@@ -111,7 +164,7 @@ ssl3_GatherData(sslSocket *ss, sslGather *gs, int flags, ssl2Gather *ssl2gs)
         SSL_TRC(30, ("%d: SSL3[%d]: gather state %d (need %d more)",
                      SSL_GETPID(), ss->fd, gs->state, gs->remainder));
         bp = ((gs->state != GS_HEADER) ? lbp : gs->hdr) + gs->offset;
-        nb = ssl_DefRecv(ss, bp, gs->remainder, flags);
+        nb = ssl3_GatherRecv(ss, gs, bp, gs->remainder, flags);
 
         if (nb > 0) {
             PRINT_BUF(60, (ss, "raw gather data:", bp, nb));
