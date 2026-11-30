@@ -88,6 +88,10 @@ public:
 
   void MaybeLoadImage();
 
+  // loading="lazy": stop waiting for the image to come near the viewport,
+  // and load it if aStartLoad.
+  void StopLazyLoading(bool aStartLoad);
+
   bool IsMap()
   {
     return GetBoolAttr(nsGkAtoms::ismap);
@@ -387,7 +391,13 @@ private:
                             nsIPrincipal* aMaybeScriptedPrincipal,
                             bool aNotify);
 
+  // Whether the image (loading="lazy") waits for coming near the viewport.
+  bool LazyLoadingWanted();
+  bool StartLazyLoading();
+
   bool mInDocResponsiveContent;
+  // Observed by the document's lazy load observer instead of loading.
+  bool mLazyLoading;
   RefPtr<ImageLoadTask> mPendingImageLoadTask;
   nsCOMPtr<nsIPrincipal> mSrcTriggeringPrincipal;
   nsCOMPtr<nsIPrincipal> mSrcsetTriggeringPrincipal;

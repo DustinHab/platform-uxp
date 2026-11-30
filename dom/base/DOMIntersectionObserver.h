@@ -118,9 +118,28 @@ public:
   : mOwner(aOwner)
   , mDocument(mOwner->GetExtantDoc())
   , mCallback(&aCb)
+  , mNativeCallback(nullptr)
   , mConnected(false)
   {
   }
+
+  // An observer for the browser itself, which reports to a function instead
+  // of a script callback.
+  typedef void (*NativeCallback)(
+    const mozilla::dom::Sequence<mozilla::OwningNonNull<DOMIntersectionObserverEntry>>& aEntries);
+  DOMIntersectionObserver(already_AddRefed<nsPIDOMWindowInner>&& aOwner,
+                          NativeCallback aCb)
+  : mOwner(aOwner)
+  , mDocument(mOwner->GetExtantDoc())
+  , mNativeCallback(aCb)
+  , mConnected(false)
+  {
+  }
+
+  // The observer that starts loading images with loading="lazy" once they
+  // come near the viewport of aDocument (null without a window).
+  static already_AddRefed<DOMIntersectionObserver>
+  CreateLazyLoadObserver(nsIDocument* aDocument);
   NS_DECL_CYCLE_COLLECTING_ISUPPORTS
   NS_DECL_CYCLE_COLLECTION_SCRIPT_HOLDER_CLASS(DOMIntersectionObserver)
   NS_DECLARE_STATIC_IID_ACCESSOR(NS_DOM_INTERSECTION_OBSERVER_IID)
@@ -178,6 +197,7 @@ protected:
   nsCOMPtr<nsPIDOMWindowInner>                    mOwner;
   RefPtr<nsIDocument>                             mDocument;
   RefPtr<mozilla::dom::IntersectionCallback>      mCallback;
+  NativeCallback                                  mNativeCallback;
   RefPtr<nsINode>                                 mRoot;
   nsCSSRect                                       mRootMargin;
   nsTArray<double>                                mThresholds;

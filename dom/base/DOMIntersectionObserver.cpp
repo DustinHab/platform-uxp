@@ -9,6 +9,8 @@
 #include "nsIFrame.h"
 #include "nsContentUtils.h"
 #include "nsLayoutUtils.h"
+#include "mozilla/Preferences.h"
+#include "mozilla/dom/HTMLImageElement.h"
 
 namespace mozilla {
 namespace dom {
@@ -539,7 +541,46 @@ DOMIntersectionObserver::Notify()
     }
   }
   mQueuedEntries.Clear();
+  if (mNativeCallback) {
+    mNativeCallback(entries);
+    return;
+  }
   mCallback->Call(this, entries, *this);
+}
+
+static void
+LazyLoadCallback(
+  const Sequence<OwningNonNull<DOMIntersectionObserverEntry>>& aEntries)
+{
+  for (const auto& entry : aEntries) {
+    if (!entry->IsIntersecting()) {
+      continue;
+    }
+    if (HTMLImageElement* image = HTMLImageElement::FromContent(entry->Target())) {
+      image->StopLazyLoading(true);
+    }
+  }
+}
+
+/* static */ already_AddRefed<DOMIntersectionObserver>
+DOMIntersectionObserver::CreateLazyLoadObserver(nsIDocument* aDocument)
+{
+  nsCOMPtr<nsPIDOMWindowInner> owner = aDocument->GetInnerWindow();
+  if (!owner || owner->GetExtantDoc() != aDocument) {
+    return nullptr;
+  }
+  RefPtr<DOMIntersectionObserver> observer =
+    new DOMIntersectionObserver(owner.forget(), LazyLoadCallback);
+  // Images start loading when they come within this distance of the
+  // viewport, so that most are there by the time they are scrolled to.
+  nsAutoString margin;
+  margin.AppendInt(Preferences::GetInt("dom.image-lazy-loading.root-margin", 600));
+  margin.AppendLiteral("px");
+  if (!observer->SetRootMargin(margin)) {
+    observer->SetRootMargin(NS_LITERAL_STRING("600px"));
+  }
+  observer->mThresholds.AppendElement(0.0);
+  return observer.forget();
 }
 
 

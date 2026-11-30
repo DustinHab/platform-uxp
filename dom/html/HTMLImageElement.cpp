@@ -6,6 +6,8 @@
 #include "mozilla/dom/HTMLImageElement.h"
 #include "mozilla/dom/HTMLImageElementBinding.h"
 #include "nsGkAtoms.h"
+#include "mozilla/Preferences.h"
+#include "mozilla/dom/DOMIntersectionObserver.h"
 #include "nsStyleConsts.h"
 #include "nsPresContext.h"
 #include "nsMappedAttributes.h"
@@ -110,6 +112,7 @@ HTMLImageElement::HTMLImageElement(already_AddRefed<mozilla::dom::NodeInfo>& aNo
   : nsGenericHTMLElement(aNodeInfo)
   , mForm(nullptr)
   , mInDocResponsiveContent(false)
+  , mLazyLoading(false)
   , mCurrentDensity(1.0)
 {
   // We start out broken
@@ -435,6 +438,10 @@ HTMLImageElement::AfterSetAttr(int32_t aNameSpaceID, nsIAtom* aName,
   } else if (aName == nsGkAtoms::sizes &&
              aNameSpaceID == kNameSpaceID_None) {
     PictureSourceSizesChanged(this, attrVal.String(), aNotify);
+  } else if (aName == nsGkAtoms::loading &&
+             aNameSpaceID == kNameSpaceID_None &&
+             mLazyLoading && !LazyLoadingWanted()) {
+    StopLazyLoading(true);
   }
 
   return nsGenericHTMLElement::AfterSetAttr(aNameSpaceID, aName,
@@ -485,7 +492,8 @@ HTMLImageElement::AfterMaybeChangeAttr(int32_t aNamespaceID, nsIAtom* aName,
         mResponsiveSelector->SetDefaultSource(aValue.String(), mSrcTriggeringPrincipal);
       }
       QueueImageLoadTask(true);
-    } else if (aNotify && OwnerDoc()->IsCurrentActiveDocument()) {
+    } else if (aNotify && OwnerDoc()->IsCurrentActiveDocument() &&
+               !mLazyLoading) {
       // If aNotify is false, we are coming from the parser or some such place;
       // we'll get bound after all the attributes have been set, so we'll do the
       // sync image load from BindToTree. Skip the LoadImage call in that case.
@@ -535,7 +543,7 @@ HTMLImageElement::AfterMaybeChangeAttr(int32_t aNamespaceID, nsIAtom* aName,
   // Because we load image synchronously in non-responsive-mode, we need to do
   // reload after the attribute has been set if the reload is triggerred by
   // cross origin changing.
-  if (forceReload) {
+  if (forceReload && !mLazyLoading) {
     if (InResponsiveMode()) {
       // per spec, full selection runs when this changes, even though
       // it doesn't directly affect the source selection
@@ -628,7 +636,9 @@ HTMLImageElement::BindToTree(nsIDocument* aDocument, nsIContent* aParent,
     // Run selection algorithm when an img element is inserted into a document
     // in order to react to changes in the environment. See note of
     // https://html.spec.whatwg.org/multipage/embedded-content.html#img-environment-changes
-    QueueImageLoadTask(false);
+    if (!StartLazyLoading()) {
+      QueueImageLoadTask(false);
+    }
   } else if (!InResponsiveMode() &&
              HasAttr(kNameSpaceID_None, nsGkAtoms::src)) {
     // We skip loading when our attributes were set from parser land,
@@ -649,7 +659,7 @@ HTMLImageElement::BindToTree(nsIDocument* aDocument, nsIContent* aParent,
     // If loading is temporarily disabled, don't even launch MaybeLoadImage.
     // Otherwise MaybeLoadImage may run later when someone has reenabled
     // loading.
-    if (LoadingEnabled()) {
+    if (LoadingEnabled() && !StartLazyLoading()) {
       nsContentUtils::AddScriptRunner(
           NewRunnableMethod(this, &HTMLImageElement::MaybeLoadImage));
     }
@@ -679,6 +689,9 @@ HTMLImageElement::UnbindFromTree(bool aDeep, bool aNullParent)
   }
 
   mLastSelectedSource = nullptr;
+
+  // Waits again when bound again.
+  StopLazyLoading(false);
 
   nsImageLoadingContent::UnbindFromTree(aDeep, aNullParent);
   nsGenericHTMLElement::UnbindFromTree(aDeep, aNullParent);
@@ -724,6 +737,69 @@ HTMLImageElement::MaybeLoadImage()
 
   if (!LoadingEnabled()) {
     CancelImageRequests(true);
+  }
+}
+
+// loading="lazy" (https://html.spec.whatwg.org/#lazy-loading-attributes),
+// except that it also applies without scripting: the browser this is for
+// runs without page scripts, and on news sites nearly every image is lazy.
+bool
+HTMLImageElement::LazyLoadingWanted()
+{
+  static bool sEnabled = true;
+  static bool sPrefCached = false;
+  if (!sPrefCached) {
+    sPrefCached = true;
+    Preferences::AddBoolVarCache(&sEnabled, "dom.image-lazy-loading.enabled",
+                                 true);
+  }
+  if (!sEnabled ||
+      !AttrValueIs(kNameSpaceID_None, nsGkAtoms::loading, nsGkAtoms::lazy,
+                   eIgnoreCase)) {
+    return false;
+  }
+  // Only in documents shown in a window (not printed copies, data
+  // documents, ...).
+  nsIDocument* doc = GetComposedDoc();
+  return doc && doc == OwnerDoc() && !doc->IsStaticDocument() &&
+         doc->GetShell() && doc->IsCurrentActiveDocument();
+}
+
+bool
+HTMLImageElement::StartLazyLoading()
+{
+  if (mLazyLoading) {
+    return true;
+  }
+  if (!LazyLoadingWanted()) {
+    return false;
+  }
+  DOMIntersectionObserver* observer = OwnerDoc()->EnsureLazyLoadImageObserver();
+  if (!observer) {
+    return false;
+  }
+  mLazyLoading = true;
+  observer->Observe(*this);
+  return true;
+}
+
+void
+HTMLImageElement::StopLazyLoading(bool aStartLoad)
+{
+  if (!mLazyLoading) {
+    return;
+  }
+  mLazyLoading = false;
+  if (DOMIntersectionObserver* observer = OwnerDoc()->GetLazyLoadImageObserver()) {
+    observer->Unobserve(*this);
+  }
+  if (!aStartLoad) {
+    return;
+  }
+  if (InResponsiveMode()) {
+    QueueImageLoadTask(true);
+  } else if (LoadingEnabled()) {
+    MaybeLoadImage();
   }
 }
 
@@ -923,7 +999,8 @@ HTMLImageElement::QueueImageLoadTask(bool aAlwaysLoad)
 {
   // If loading is temporarily disabled, we don't want to queue tasks
   // that may then run when loading is re-enabled.
-  if (!LoadingEnabled() || !this->OwnerDoc()->IsCurrentActiveDocument()) {
+  if (!LoadingEnabled() || !this->OwnerDoc()->IsCurrentActiveDocument() ||
+      mLazyLoading) {
     return;
   }
 
@@ -979,6 +1056,11 @@ nsresult
 HTMLImageElement::LoadSelectedImage(bool aForce, bool aNotify, bool aAlwaysLoad)
 {
   nsresult rv = NS_ERROR_FAILURE;
+
+  if (mLazyLoading) {
+    // Loads once it comes near the viewport (StopLazyLoading).
+    return NS_OK;
+  }
 
   if (aForce) {
     // In responsive mode we generally want to re-run the full

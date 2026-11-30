@@ -1586,6 +1586,7 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN_INTERNAL(nsDocument)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mSecurityInfo)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mDisplayDocument)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mFontFaceSet)
+  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mLazyLoadImageObserver)
 
   // Traverse all nsDocument nsCOMPtrs.
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mParser)
@@ -1729,6 +1730,7 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(nsDocument)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mImportManager)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mSubImportLinks)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mFontFaceSet)
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mLazyLoadImageObserver)
 
   tmp->mParentDocument = nullptr;
 
@@ -11969,6 +11971,16 @@ nsDocument::UpdateIntersectionObservations()
       observer->Update(this, time);
     }
   }
+}
+
+DOMIntersectionObserver*
+nsIDocument::EnsureLazyLoadImageObserver()
+{
+  if (!mLazyLoadImageObserver) {
+    mLazyLoadImageObserver =
+      DOMIntersectionObserver::CreateLazyLoadObserver(this);
+  }
+  return mLazyLoadImageObserver;
 }
 
 void

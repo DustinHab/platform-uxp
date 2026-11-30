@@ -2800,6 +2800,14 @@ public:
   virtual void ScheduleIntersectionObserverNotification() = 0;
   virtual void NotifyIntersectionObservers() = 0;
 
+  // The observer that starts loading images with loading="lazy" once they
+  // come near the viewport, created on first use (null without a window).
+  mozilla::dom::DOMIntersectionObserver* EnsureLazyLoadImageObserver();
+  mozilla::dom::DOMIntersectionObserver* GetLazyLoadImageObserver()
+  {
+    return mLazyLoadImageObserver;
+  }
+
   bool ShouldThrowOnDynamicMarkupInsertion()
   {
     return mThrowOnDynamicMarkupInsertionCounter;
@@ -2967,6 +2975,8 @@ protected:
 
   // container for per-context fonts (downloadable, SVG, etc.)
   RefPtr<mozilla::dom::FontFaceSet> mFontFaceSet;
+
+  RefPtr<mozilla::dom::DOMIntersectionObserver> mLazyLoadImageObserver;
 
   // True if dom.webcomponents.enabled pref is set when document is created.
   bool mIsWebComponentsEnabled : 1;

@@ -9,6 +9,20 @@
 #include "nsIFrame.h"
 #include "mozilla/Likely.h"
 #include "mozilla/UniquePtr.h"
+#include "nsGkAtoms.h"
+
+// Whether an <img> has loading="lazy": it loads once it comes near the
+// viewport (HTMLImageElement), so the parser does not preload it.
+static bool
+IsLazyLoadingImage(nsHtml5HtmlAttributes* aAttributes)
+{
+  for (int32_t i = 0; i < aAttributes->getLength(); i++) {
+    if (aAttributes->getLocalNameNoBoundsCheck(i) == nsGkAtoms::loading) {
+      return aAttributes->getValueNoBoundsCheck(i).LowerCaseEqualsASCII("lazy");
+    }
+  }
+  return false;
+}
 
 nsHtml5TreeBuilder::nsHtml5TreeBuilder(nsHtml5OplessBuilder* aBuilder)
   : scriptingEnabled(false)
@@ -139,7 +153,10 @@ nsHtml5TreeBuilder::createElement(int32_t aNamespace,
   if (mSpeculativeLoadStage) {
     switch (aNamespace) {
       case kNameSpaceID_XHTML:
-        if (nsHtml5Atoms::img == aName) {
+        if (nsHtml5Atoms::img == aName && IsLazyLoadingImage(aAttributes)) {
+          // loading="lazy": loads once it comes near the viewport
+          // (HTMLImageElement), so do not preload it.
+        } else if (nsHtml5Atoms::img == aName) {
           nsHtml5String url =
             aAttributes->getValue(nsHtml5AttributeName::ATTR_SRC);
           nsHtml5String srcset =
