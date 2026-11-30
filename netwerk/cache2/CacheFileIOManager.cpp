@@ -1104,6 +1104,7 @@ NS_IMPL_ISUPPORTS(CacheFileIOManager, nsITimerCallback)
 CacheFileIOManager::CacheFileIOManager()
   : mShuttingDown(false)
   , mTreeCreated(false)
+  , mFreeSpace(-1)
   , mTreeCreationFailed(false)
   , mOverLimitEvicting(false)
   , mRemovingTrashDirs(false)
@@ -1558,7 +1559,7 @@ CacheFileIOManager::OpenFileInternal(const SHA1Sum::Hash *aHash,
     NS_ENSURE_SUCCESS(rv, rv);
 
     bool exists;
-    rv = file->Exists(&exists);
+    rv = FileExists(aHash, file, &exists);
     NS_ENSURE_SUCCESS(rv, rv);
 
     if (exists) {
@@ -1585,7 +1586,7 @@ CacheFileIOManager::OpenFileInternal(const SHA1Sum::Hash *aHash,
   }
 
   bool exists, evictedAsPinned = false, evictedAsNonPinned = false;
-  rv = file->Exists(&exists);
+  rv = FileExists(aHash, file, &exists);
   NS_ENSURE_SUCCESS(rv, rv);
 
   if (exists && mContextEvictor) {
@@ -1962,7 +1963,7 @@ CacheFileIOManager::WriteInternal(CacheFileHandle *aHandle, int64_t aOffset,
   // Check whether this write would cause critical low disk space.
   if (aHandle->mFileSize < aOffset + aCount) {
     int64_t freeSpace = -1;
-    rv = mCacheDirectory->GetDiskSpaceAvailable(&freeSpace);
+    rv = GetDiskSpaceAvailable(&freeSpace);
     if (NS_WARN_IF(NS_FAILED(rv))) {
       LOG(("CacheFileIOManager::WriteInternal() - GetDiskSpaceAvailable() "
            "failed! [rv=0x%08x]", rv));
@@ -1990,9 +1991,16 @@ CacheFileIOManager::WriteInternal(CacheFileHandle *aHandle, int64_t aOffset,
     uint32_t oldSizeInK = aHandle->FileSizeInK();
     int64_t writeEnd = aOffset + bytesWritten;
 
+    if (mFreeSpace >= 0 && aHandle->mFileSize < writeEnd) {
+      mFreeSpace -= writeEnd - aHandle->mFileSize;
+    }
+
     if (aTruncate) {
-      rv = TruncFile(aHandle->mFD, writeEnd);
-      NS_ENSURE_SUCCESS(rv, rv);
+      // Usually the metadata written last ends the file already.
+      if (aHandle->mFileSize > writeEnd) {
+        rv = TruncFile(aHandle->mFD, writeEnd);
+        NS_ENSURE_SUCCESS(rv, rv);
+      }
 
       aHandle->mFileSize = writeEnd;
     } else {
@@ -2476,7 +2484,7 @@ CacheFileIOManager::TruncateSeekSetEOFInternal(CacheFileHandle *aHandle,
   // Check whether this operation would cause critical low disk space.
   if (aHandle->mFileSize < aEOFPos) {
     int64_t freeSpace = -1;
-    rv = mCacheDirectory->GetDiskSpaceAvailable(&freeSpace);
+    rv = GetDiskSpaceAvailable(&freeSpace);
     if (NS_WARN_IF(NS_FAILED(rv))) {
       LOG(("CacheFileIOManager::TruncateSeekSetEOFInternal() - "
            "GetDiskSpaceAvailable() failed! [rv=0x%08x]", rv));
@@ -3486,6 +3494,48 @@ CacheFileIOManager::UpdateIndexEntry(CacheFileHandle *aHandle,
 }
 
 nsresult
+CacheFileIOManager::FileExists(const SHA1Sum::Hash *aHash, nsIFile *aFile,
+                               bool *aExists)
+{
+  // Every lookup on disk is a system call searching a directory of
+  // thousands of entries (on an old Mac a good part of the cost of storing
+  // a new entry). When the index is up to date and has no entry, there is
+  // no file either; should there be a stray one anyway, creating the entry
+  // truncates it.
+  CacheIndex::EntryStatus status;
+  if (NS_SUCCEEDED(CacheIndex::HasEntry(*aHash, &status)) &&
+      status == CacheIndex::DOES_NOT_EXIST) {
+    *aExists = false;
+    return NS_OK;
+  }
+  return aFile->Exists(aExists);
+}
+
+nsresult
+CacheFileIOManager::GetDiskSpaceAvailable(int64_t *aFreeSpace)
+{
+  MOZ_ASSERT(IsOnIOThreadOrCeased());
+
+  // Asked before every write that makes a file longer; a value read in the
+  // last second, less what was written since, is good enough to keep the
+  // disk from filling up.
+  TimeStamp now = TimeStamp::NowLoRes();
+  if (mFreeSpace >= 0 && !mFreeSpaceTime.IsNull() &&
+      (now - mFreeSpaceTime).ToMilliseconds() < 1000) {
+    *aFreeSpace = mFreeSpace;
+    return NS_OK;
+  }
+  nsresult rv = mCacheDirectory->GetDiskSpaceAvailable(aFreeSpace);
+  if (NS_SUCCEEDED(rv)) {
+    mFreeSpace = *aFreeSpace;
+    mFreeSpaceTime = now;
+  } else {
+    mFreeSpace = -1;
+  }
+  return rv;
+}
+
+nsresult
 CacheFileIOManager::CreateFile(CacheFileHandle *aHandle)
 {
   MOZ_ASSERT(!aHandle->mFD);
@@ -3501,10 +3551,13 @@ CacheFileIOManager::CreateFile(CacheFileHandle *aHandle)
 
     aHandle->mFile.swap(file);
   } else {
+#ifdef DEBUG
+    // A system call for every new entry, only for the warning.
     bool exists;
     if (NS_SUCCEEDED(aHandle->mFile->Exists(&exists)) && exists) {
       NS_WARNING("Found a file that should not exist!");
     }
+#endif
   }
 
   rv = OpenNSPRHandle(aHandle, true);

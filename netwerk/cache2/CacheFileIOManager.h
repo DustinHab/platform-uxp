@@ -416,6 +416,11 @@ private:
   nsresult FindTrashDirToRemove();
 
   nsresult CreateFile(CacheFileHandle *aHandle);
+  // aFile->Exists(), unless the index knows there is no such entry.
+  nsresult FileExists(const SHA1Sum::Hash *aHash, nsIFile *aFile,
+                      bool *aExists);
+  // The cache directory's free disk space, read at most once a second.
+  nsresult GetDiskSpaceAvailable(int64_t *aFreeSpace);
   static void HashToStr(const SHA1Sum::Hash *aHash, nsACString &_retval);
   static nsresult StrToHash(const nsACString &aHash, SHA1Sum::Hash *_retval);
   nsresult GetFile(const SHA1Sum::Hash *aHash, nsIFile **_retval);
@@ -457,6 +462,9 @@ private:
   RefPtr<CacheIOThread>                mIOThread;
   nsCOMPtr<nsIFile>                    mCacheDirectory;
   bool                                 mTreeCreated;
+  // GetDiskSpaceAvailable: last value (less what was written since), or -1.
+  int64_t                              mFreeSpace;
+  TimeStamp                            mFreeSpaceTime;
   bool                                 mTreeCreationFailed;
   CacheFileHandles                     mHandles;
   nsTArray<CacheFileHandle *>          mHandlesByLastUsed;
