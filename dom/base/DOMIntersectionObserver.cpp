@@ -233,26 +233,47 @@ DOMIntersectionObserver::TakeRecords(nsTArray<RefPtr<DOMIntersectionObserverEntr
   mQueuedEntries.Clear();
 }
 
-static bool
-CheckSimilarOrigin(nsINode* aNode1, nsINode* aNode2)
+// Whether the intersection root and a target are in similar-origin browsing
+// contexts, for all the targets of one update. A base domain comes from the
+// effective TLD service and is slow to get, so the root's is looked up at
+// most once, and not at all for targets sharing the root's principal (all
+// targets in the root's document).
+class SimilarOriginCheck
 {
-  nsIPrincipal* principal1 = aNode1->NodePrincipal();
-  nsIPrincipal* principal2 = aNode2->NodePrincipal();
-  nsAutoCString baseDomain1;
-  nsAutoCString baseDomain2;
+public:
+  explicit SimilarOriginCheck(nsINode* aRoot)
+    : mRootPrincipal(aRoot->NodePrincipal())
+    , mHaveRootBaseDomain(false)
+    , mRootBaseDomainFailed(false)
+  {}
 
-  nsresult rv = principal1->GetBaseDomain(baseDomain1);
-  if (NS_FAILED(rv)) {
-    return principal1 == principal2;
+  bool Check(nsINode* aTarget)
+  {
+    nsIPrincipal* targetPrincipal = aTarget->NodePrincipal();
+    if (targetPrincipal == mRootPrincipal) {
+      return true;
+    }
+    if (!mHaveRootBaseDomain) {
+      mHaveRootBaseDomain = true;
+      mRootBaseDomainFailed =
+        NS_FAILED(mRootPrincipal->GetBaseDomain(mRootBaseDomain));
+    }
+    if (mRootBaseDomainFailed) {
+      return false;
+    }
+    nsAutoCString targetBaseDomain;
+    if (NS_FAILED(targetPrincipal->GetBaseDomain(targetBaseDomain))) {
+      return false;
+    }
+    return mRootBaseDomain == targetBaseDomain;
   }
 
-  rv = principal2->GetBaseDomain(baseDomain2);
-  if (NS_FAILED(rv)) {
-    return principal1 == principal2;
-  }
-
-  return baseDomain1 == baseDomain2;
-}
+private:
+  nsIPrincipal* mRootPrincipal;
+  nsAutoCString mRootBaseDomain;
+  bool mHaveRootBaseDomain;
+  bool mRootBaseDomainFailed;
+};
 
 static Maybe<nsRect>
 EdgeInclusiveIntersection(const nsRect& aRect, const nsRect& aOtherRect)
@@ -358,6 +379,11 @@ DOMIntersectionObserver::Update(nsIDocument* aDocument, DOMHighResTimeStamp time
     rootMargin.Side(side) = nsLayoutUtils::ComputeCBDependentValue(basis, coord);
   }
 
+  Maybe<SimilarOriginCheck> similarOrigin;
+  if (root) {
+    similarOrigin.emplace(root);
+  }
+
   for (size_t i = 0; i < mObservationTargets.Length(); ++i) {
     Element* target = mObservationTargets.ElementAt(i);
     nsIFrame* targetFrame = target->GetPrimaryFrame();
@@ -424,7 +450,7 @@ DOMIntersectionObserver::Update(nsIDocument* aDocument, DOMHighResTimeStamp time
     }
  
     if (root && target) {
-      isInSimilarOriginBrowsingContext = CheckSimilarOrigin(root, target) ?
+      isInSimilarOriginBrowsingContext = similarOrigin->Check(target) ?
         BrowsingContextInfo::SimilarOriginBrowsingContext :
         BrowsingContextInfo::DifferentOriginBrowsingContext;
     }

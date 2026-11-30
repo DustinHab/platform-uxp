@@ -408,6 +408,7 @@ private:
 
   static mozilla::TimeDuration GetMinRecomputeVisibilityInterval();
   static mozilla::TimeDuration GetMinNotifyIntersectionObserversInterval();
+  static bool UpdateIntersectionObserversEveryTick();
 
   bool HaveFrameRequestCallbacks() const {
     return mFrameRequestCallbackDocs.Length() != 0;
@@ -445,10 +446,19 @@ private:
 
   const mozilla::TimeDuration mMinNotifyIntersectionObserversInterval;
 
+  // Whether intersection observations are updated on every tick, or only on
+  // the ticks that notify the observers (at most every
+  // mMinNotifyIntersectionObserversInterval).
+  const bool mUpdateIntersectionObserversEveryTick;
+
   bool mThrottled;
   bool mNeedToRecomputeVisibility;
   bool mTestControllingRefreshes;
   bool mViewManagerFlushIsPending;
+  // True if a tick left out updating the intersection observations of a
+  // document that has observers; keeps the timer running until they are
+  // updated.
+  bool mIntersectionObserverUpdatePending;
   bool mInRefresh;
 
   // True if the refresh driver is suspended waiting for transaction

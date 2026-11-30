@@ -997,6 +997,22 @@ nsRefreshDriver::GetMinNotifyIntersectionObserversInterval()
   return TimeDuration::FromMilliseconds(interval);
 }
 
+/* static */ bool
+nsRefreshDriver::UpdateIntersectionObserversEveryTick()
+{
+  // Updating intersection observations walks the frame tree up from every
+  // target, and pages lazily loading their images have hundreds of them. A
+  // G4 spent a tenth of its time on that, tick after tick, while anything on
+  // the page was animating, for notifications sent ten times a second.
+#if defined(__ppc__) || defined(__POWERPC__)
+  const bool kDefault = false;
+#else
+  const bool kDefault = true;
+#endif
+  return Preferences::GetBool(
+    "layout.visibility.update-intersection-observers-every-tick", kDefault);
+}
+
 double
 nsRefreshDriver::GetRefreshTimerInterval() const
 {
@@ -1041,10 +1057,13 @@ nsRefreshDriver::nsRefreshDriver(nsPresContext* aPresContext)
     mMinRecomputeVisibilityInterval(GetMinRecomputeVisibilityInterval()),
     mMinNotifyIntersectionObserversInterval(
       GetMinNotifyIntersectionObserversInterval()),
+    mUpdateIntersectionObserversEveryTick(
+      UpdateIntersectionObserversEveryTick()),
     mThrottled(false),
     mNeedToRecomputeVisibility(false),
     mTestControllingRefreshes(false),
     mViewManagerFlushIsPending(false),
+    mIntersectionObserverUpdatePending(false),
     mInRefresh(false),
     mWaitingForTransaction(false),
     mSkippedPaints(false),
@@ -1302,6 +1321,7 @@ nsRefreshDriver::ObserverCount() const
   sum += mFrameRequestCallbackDocs.Length();
   sum += mThrottledFrameRequestCallbackDocs.Length();
   sum += mViewManagerFlushIsPending;
+  sum += mIntersectionObserverUpdatePending;
   return sum;
 }
 
@@ -1782,11 +1802,21 @@ nsRefreshDriver::Tick(int64_t aNowEpoch, TimeStamp aNowTime)
       aNowTime + mMinNotifyIntersectionObserversInterval;
     notifyIntersectionObservers = true;
   }
+  // Unless updating on every tick, update the observations right before the
+  // observers are notified, and keep ticking until then when an update was
+  // left out, so that nothing is missed when the page comes to rest.
+  bool updateIntersectionObservations =
+    notifyIntersectionObservers || mUpdateIntersectionObserversEveryTick;
+  mIntersectionObserverUpdatePending = false;
   nsCOMArray<nsIDocument> documents;
   CollectDocuments(mPresContext->Document(), &documents);
   for (int32_t i = 0; i < documents.Count(); ++i) {
     nsIDocument* doc = documents[i];
-    doc->UpdateIntersectionObservations();
+    if (updateIntersectionObservations) {
+      doc->UpdateIntersectionObservations();
+    } else if (doc->HasIntersectionObservers()) {
+      mIntersectionObserverUpdatePending = true;
+    }
     if (notifyIntersectionObservers) {
       doc->ScheduleIntersectionObserverNotification();
     }
