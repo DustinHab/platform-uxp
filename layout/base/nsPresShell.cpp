@@ -181,6 +181,7 @@
 #include "mozilla/css/GroupRule.h"
 #include "mozilla/css/StyleRule.h"
 #include "nsCSSPseudoElements.h"
+#include "nsCSSRules.h"
 #include "nsIDOMHTMLElement.h"
 #include "nsIDragSession.h"
 #include "nsIFrameInlines.h"
@@ -4401,13 +4402,20 @@ PresShell::ReconstructFrames()
 // the elements its selectors match, or too many selectors to be cheaper
 // than restyling everything.
 static bool
-CollectSubjectSelectors(css::Rule* aRule, nsTArray<nsCSSSelector*>& aSelectors)
+CollectSubjectSelectors(css::Rule* aRule, nsTArray<nsCSSSelector*>& aSelectors,
+                        nsTArray<nsString>& aKeyframesNames)
 {
   static const size_t kMaxSelectors = 400;
   switch (aRule->GetType()) {
     case css::Rule::CHARSET_RULE:
     case css::Rule::NAMESPACE_RULE:
     case css::Rule::PAGE_RULE:
+      return true;
+    case css::Rule::KEYFRAMES_RULE:
+      // Affects the elements whose animations use the name (besides the
+      // ones the sheet's own rules give it to).
+      aKeyframesNames.AppendElement(
+        static_cast<nsCSSKeyframesRule*>(aRule)->GetName());
       return true;
     case css::Rule::MEDIA_RULE:
     case css::Rule::SUPPORTS_RULE:
@@ -4416,7 +4424,8 @@ CollectSubjectSelectors(css::Rule* aRule, nsTArray<nsCSSSelector*>& aSelectors)
       // few more elements than needed.
       css::GroupRule* group = static_cast<css::GroupRule*>(aRule);
       for (int32_t i = 0, n = group->StyleRuleCount(); i < n; i++) {
-        if (!CollectSubjectSelectors(group->GetStyleRuleAt(i), aSelectors)) {
+        if (!CollectSubjectSelectors(group->GetStyleRuleAt(i), aSelectors,
+                                     aKeyframesNames)) {
           return false;
         }
       }
@@ -4458,18 +4467,56 @@ CollectSubjectSelectors(css::Rule* aRule, nsTArray<nsCSSSelector*>& aSelectors)
 }
 
 static bool
-CollectSubjectSelectors(StyleSheet* aSheet, nsTArray<nsCSSSelector*>& aSelectors)
+CollectSubjectSelectors(StyleSheet* aSheet, nsTArray<nsCSSSelector*>& aSelectors,
+                        nsTArray<nsString>& aKeyframesNames)
 {
   CSSStyleSheet* sheet = aSheet->AsConcrete();
   if (sheet->GetScopeElement() || !sheet->IsComplete()) {
     return false;
   }
   for (int32_t i = 0, n = sheet->StyleRuleCount(); i < n; i++) {
-    if (!CollectSubjectSelectors(sheet->GetStyleRuleAt(i), aSelectors)) {
+    if (!CollectSubjectSelectors(sheet->GetStyleRuleAt(i), aSelectors,
+                                 aKeyframesNames)) {
       return false;
     }
   }
   return true;
+}
+
+static bool
+UsesKeyframes(nsIFrame* aFrame, const nsTArray<nsString>& aNames)
+{
+  if (!aFrame) {
+    return false;
+  }
+  const nsStyleDisplay* display = aFrame->StyleDisplay();
+  for (uint32_t i = 0; i < display->mAnimationNameCount; i++) {
+    if (aNames.Contains(display->mAnimations[i].GetName())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Restyles the elements whose boxes (or ::before or ::after) have an
+// animation using one of aNames, so that it picks up the new keyframes;
+// elements without boxes run no animations.
+static void
+RestyleElementsUsingKeyframes(RestyleManager* aRestyleManager, Element* aRoot,
+                              const nsTArray<nsString>& aNames)
+{
+  for (nsIContent* node = aRoot; node; node = node->GetNextNode(aRoot)) {
+    if (!node->IsElement()) {
+      continue;
+    }
+    Element* element = node->AsElement();
+    if (UsesKeyframes(element->GetPrimaryFrame(), aNames) ||
+        UsesKeyframes(nsLayoutUtils::GetBeforeFrame(element), aNames) ||
+        UsesKeyframes(nsLayoutUtils::GetAfterFrame(element), aNames)) {
+      aRestyleManager->PostRestyleEvent(element, eRestyle_Self,
+                                        nsChangeHint(0));
+    }
+  }
 }
 
 void
@@ -4526,19 +4573,26 @@ nsIPresShell::RestyleForCSSRuleChanges(bool aOnlyRecordedChanges)
     // the beginning of this function, and that we need to restyle the whole
     // document, or the elements the added sheets' rules match.
     RestyleHintData data;
+    nsTArray<nsString> keyframesNames;
     bool targeted = onlyAddedSheets &&
                     mSheetsForTargetedRestyles.Length() +
                       addedSheets.Length() <= 256;
     for (size_t i = 0; targeted && i < addedSheets.Length(); i++) {
       targeted = CollectSubjectSelectors(addedSheets[i],
-                                         data.mSelectorsForDescendants);
+                                         data.mSelectorsForDescendants,
+                                         keyframesNames);
     }
-    if (targeted && !data.mSelectorsForDescendants.IsEmpty()) {
-      // The pending restyle points to the selectors of these sheets.
-      mSheetsForTargetedRestyles.AppendElements(addedSheets);
-      restyleManager->PostRestyleEvent(root, eRestyle_SomeDescendants,
-                                       nsChangeHint(0), &data);
-    } else if (!targeted) {
+    if (targeted) {
+      if (!data.mSelectorsForDescendants.IsEmpty()) {
+        // The pending restyle points to the selectors of these sheets.
+        mSheetsForTargetedRestyles.AppendElements(addedSheets);
+        restyleManager->PostRestyleEvent(root, eRestyle_SomeDescendants,
+                                         nsChangeHint(0), &data);
+      }
+      if (!keyframesNames.IsEmpty()) {
+        RestyleElementsUsingKeyframes(restyleManager, root, keyframesNames);
+      }
+    } else {
       restyleManager->PostRestyleEvent(root, eRestyle_Subtree,
                                        nsChangeHint(0));
     }
