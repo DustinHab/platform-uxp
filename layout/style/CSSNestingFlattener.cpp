@@ -947,11 +947,127 @@ private:
   bool mSawNesting;
 };
 
+// False only if no rule can be nested in a style rule: no brace inside the
+// block of a style rule, outside comments and strings. One pass without
+// allocating, where flattening builds a rewritten copy of every sheet and
+// throws it away unless it saw nesting, which most sheets have none of.
+// Anything unusual (a brace within parentheses or brackets, an escaped brace
+// or quote, a string running to the end of a line, unbalanced braces) counts
+// as possible nesting.
+static bool
+MayContainNesting(const nsAString& aInput)
+{
+  const char16_t* p = aInput.BeginReading();
+  const char16_t* end = aInput.EndReading();
+  // Kinds of the open blocks, innermost last: true for a style rule.
+  AutoTArray<bool, 32> blocks;
+  bool preludeStarted = false;
+  bool atRulePrelude = false;
+  int32_t parenDepth = 0;
+
+  while (p < end) {
+    char16_t c = *p++;
+    switch (c) {
+      case '/':
+        // Not within parentheses, where "/*" may be part of a url().
+        if (parenDepth == 0 && p < end && *p == '*') {
+          ++p;
+          while (p < end && !(p[0] == '*' && p + 1 < end && p[1] == '/')) {
+            ++p;
+          }
+          p = p < end ? p + 2 : end;
+          continue;
+        }
+        break;
+      case '"':
+      case '\'':
+        while (true) {
+          if (p >= end) {
+            return true;
+          }
+          char16_t d = *p++;
+          if (d == c) {
+            break;
+          }
+          if (d == '\\') {
+            if (p < end) {
+              ++p;
+            }
+            continue;
+          }
+          if (d == '\n' || d == '\r' || d == '\f') {
+            return true;
+          }
+        }
+        preludeStarted = true;
+        continue;
+      case '\\':
+        if (p < end) {
+          if (*p == '{' || *p == '}' || *p == '"' || *p == '\'') {
+            return true;
+          }
+          ++p;
+        }
+        break;
+      case '(':
+      case '[':
+        ++parenDepth;
+        break;
+      case ')':
+      case ']':
+        if (parenDepth > 0) {
+          --parenDepth;
+        }
+        break;
+      case '{':
+        if (parenDepth > 0 ||
+            (!blocks.IsEmpty() && blocks.LastElement())) {
+          return true;
+        }
+        blocks.AppendElement(!atRulePrelude);
+        preludeStarted = false;
+        atRulePrelude = false;
+        continue;
+      case '}':
+        if (parenDepth > 0 || blocks.IsEmpty()) {
+          return true;
+        }
+        blocks.RemoveElementAt(blocks.Length() - 1);
+        preludeStarted = false;
+        atRulePrelude = false;
+        continue;
+      case ';':
+        if (parenDepth == 0) {
+          preludeStarted = false;
+          atRulePrelude = false;
+          continue;
+        }
+        break;
+      case ' ':
+      case '\t':
+      case '\r':
+      case '\n':
+      case '\f':
+        continue;
+      default:
+        break;
+    }
+    if (!preludeStarted) {
+      preludeStarted = true;
+      atRulePrelude = c == '@';
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 bool
 FlattenBasicCSSNesting(const nsAString& aInput, nsAString& aOutput)
 {
+  if (!MayContainNesting(aInput)) {
+    return false;
+  }
   CSSNestingFlattener flattener(aInput);
   return flattener.Flatten(aOutput);
 }
