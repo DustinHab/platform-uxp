@@ -2030,10 +2030,14 @@ Declaration::AddVariable(const nsAString& aName,
 {
   MOZ_ASSERT(IsMutable());
 
-  nsTArray<nsString>::index_type index = mVariableOrder.IndexOf(aName);
-  if (index == nsTArray<nsString>::NoIndex) {
+  nsTArray<nsString>::index_type index = VariableIndex(aName);
+  bool added = index == nsTArray<nsString>::NoIndex;
+  if (added) {
     index = mVariableOrder.Length();
     mVariableOrder.AppendElement(aName);
+    if (mVariableIndexes) {
+      mVariableIndexes->Put(aName, index);
+    }
   }
 
   if (!aIsImportant && !aOverrideImportant &&
@@ -2095,8 +2099,32 @@ Declaration::AddVariable(const nsAString& aName,
   }
 
   uint32_t propertyIndex = index + eCSSProperty_COUNT;
-  mOrder.RemoveElement(propertyIndex);
+  if (!added) {
+    // A new name has a new index, which mOrder cannot hold yet.
+    mOrder.RemoveElement(propertyIndex);
+  }
   mOrder.AppendElement(propertyIndex);
+}
+
+nsTArray<nsString>::index_type
+Declaration::VariableIndex(const nsAString& aName)
+{
+  static const uint32_t kMinVariablesForIndexes = 16;
+  if (!mVariableIndexes) {
+    if (mVariableOrder.Length() < kMinVariablesForIndexes) {
+      return mVariableOrder.IndexOf(aName);
+    }
+    mVariableIndexes = new nsDataHashtable<nsStringHashKey, uint32_t>(
+      mVariableOrder.Length() * 2);
+    for (uint32_t i = 0, n = mVariableOrder.Length(); i < n; i++) {
+      mVariableIndexes->Put(mVariableOrder[i], i);
+    }
+  }
+  uint32_t index;
+  if (mVariableIndexes->Get(aName, &index)) {
+    return index;
+  }
+  return nsTArray<nsString>::NoIndex;
 }
 
 void
@@ -2108,7 +2136,7 @@ Declaration::RemoveVariable(const nsAString& aName)
   if (mImportantVariables) {
     mImportantVariables->Remove(aName);
   }
-  nsTArray<nsString>::index_type index = mVariableOrder.IndexOf(aName);
+  nsTArray<nsString>::index_type index = VariableIndex(aName);
   if (index != nsTArray<nsString>::NoIndex) {
     mOrder.RemoveElement(index + eCSSProperty_COUNT);
   }

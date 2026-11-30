@@ -23,6 +23,8 @@
 #include "nsCSSDataBlock.h"
 #include "nsCSSPropertyID.h"
 #include "nsCSSProps.h"
+#include "nsDataHashtable.h"
+#include "nsHashKeys.h"
 #include "nsIStyleRule.h"
 #include "nsStringFwd.h"
 #include "nsTArray.h"
@@ -353,6 +355,7 @@ public:
     mImportantVariables = nullptr;
     mOrder.Clear();
     mVariableOrder.Clear();
+    mVariableIndexes = nullptr;
   }
 
   ImportantStyleData* GetImportantStyleData() {
@@ -456,6 +459,15 @@ private:
 
   // variable names of custom properties found in mOrder
   nsTArray<nsString> mVariableOrder;
+
+  // Indexes into mVariableOrder by name, once it has grown long enough that
+  // searching it for every added variable would cost too much (design token
+  // rules set hundreds of custom properties at once). Not copied; rebuilt
+  // when needed.
+  nsAutoPtr<nsDataHashtable<nsStringHashKey, uint32_t>> mVariableIndexes;
+
+  // The index of aName in mVariableOrder, or nsTArray's NoIndex.
+  nsTArray<nsString>::index_type VariableIndex(const nsAString& aName);
 
   // never null, except while expanded, or before the first call to
   // InitializeEmpty or CompressFrom.

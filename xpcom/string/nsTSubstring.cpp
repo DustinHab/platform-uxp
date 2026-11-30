@@ -756,8 +756,10 @@ nsTSubstring_CharT::SetIsVoid(bool aVal)
 bool
 nsTSubstring_CharT::Equals(const self_type& aStr) const
 {
+  // Copies of a string share its buffer.
   return mLength == aStr.mLength &&
-         char_traits::compare(mData, aStr.mData, mLength) == 0;
+         (mData == aStr.mData ||
+          char_traits::compare(mData, aStr.mData, mLength) == 0);
 }
 
 bool
