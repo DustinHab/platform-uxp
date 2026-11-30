@@ -47,6 +47,18 @@ int mi_version(void) mi_attr_noexcept {
 #define MI_DEFAULT_ARENA_EAGER_COMMIT 2
 #endif
 
+// Purge (decommit) freed memory after this many milli-seconds, or never (-1).
+// On Mac OS X 10.5, madvise(MADV_DONTNEED) only deactivates the pages and
+// frees nothing, but it splits the VM map entries, which the kernel searches
+// linearly on every page fault and VM call: purging only costs time there.
+#ifndef MI_DEFAULT_PURGE_DELAY
+#if defined(__APPLE__) && (defined(__POWERPC__) || defined(__ppc__))
+#define MI_DEFAULT_PURGE_DELAY (-1)
+#else
+#define MI_DEFAULT_PURGE_DELAY 1000
+#endif
+#endif
+
 // in KiB
 #ifndef MI_DEFAULT_ARENA_RESERVE
  #if (MI_INTPTR_SIZE>4)
@@ -137,7 +149,7 @@ static mi_option_desc_t mi_options[_mi_option_last] =
   { 0, MI_OPTION_UNINIT, MI_OPTION(deprecated_abandoned_page_purge) }, 
   { 0, MI_OPTION_UNINIT, MI_OPTION(deprecated_segment_reset) },   // reset segment memory on free (needs eager commit)
   { 1, MI_OPTION_UNINIT, MI_OPTION(deprecated_eager_commit_delay) },  
-  { 1000,MI_OPTION_UNINIT, MI_OPTION_LEGACY(purge_delay,reset_delay) },  // purge delay in milli-seconds
+  { MI_DEFAULT_PURGE_DELAY,MI_OPTION_UNINIT, MI_OPTION_LEGACY(purge_delay,reset_delay) },  // purge delay in milli-seconds
   { 0,   MI_OPTION_UNINIT, MI_OPTION(use_numa_nodes) },           // 0 = use available numa nodes, otherwise use at most N nodes.
   { 0,   MI_OPTION_UNINIT, MI_OPTION_LEGACY(disallow_os_alloc,limit_os_alloc) },           // 1 = do not use OS memory for allocation (but only reserved arenas)
   { 100, MI_OPTION_UNINIT, MI_OPTION(os_tag) },                   // only apple specific for now but might serve more or less related purpose
