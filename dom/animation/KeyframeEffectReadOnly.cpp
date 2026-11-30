@@ -975,13 +975,24 @@ KeyframeEffectReadOnly::CanThrottle() const
     return true;
   }
 
+  // Every update of a visible animation on the main thread repaints: the
+  // display list of the whole visible page is built and compared again,
+  // however small the animated element. On slow machines (a G4 spent 40%
+  // of its time on a 28 px spinner) update at most every few frames.
+  // Checked first because it is cheap: finding out whether the frame is
+  // scrolled out of view walks up the frame tree, transforms and all, and
+  // would throttle the animation all the same.
+  if (CanThrottleMainThreadUpdate()) {
+    return true;
+  }
+
   // We can throttle the animation if the animation is paint only and
   // the target frame is out of view, draws nothing, or the document is in
   // background tabs.
   if (CanIgnoreIfNotVisible()) {
     nsIPresShell* presShell = GetPresShell();
     if ((presShell && !presShell->IsActive()) ||
-        frame->IsScrolledOutOfView() ||
+        IsScrolledOutOfView(*frame) ||
         !frame->StyleVisibility()->IsVisible() ||
         frame->GetVisualOverflowRect().IsEmpty()) {
       // A transform animation also changes the overflow region (and so
@@ -993,14 +1004,6 @@ KeyframeEffectReadOnly::CanThrottle() const
       }
       return true;
     }
-  }
-
-  // Every update of a visible animation on the main thread repaints: the
-  // display list of the whole visible page is built and compared again,
-  // however small the animated element. On slow machines (a G4 spent 40%
-  // of its time on a 28 px spinner) update at most every few frames.
-  if (CanThrottleMainThreadUpdate()) {
-    return true;
   }
 
   // First we need to check layer generation and transform overflow
@@ -1051,10 +1054,42 @@ KeyframeEffectReadOnly::CanThrottle() const
 #if defined(__ppc__) || defined(__POWERPC__)
 static const uint32_t kDefaultMainThreadInterval = 33;   // 30 per second
 static const uint32_t kDefaultLoopingInterval = 67;      // 15 per second
+static const uint32_t kDefaultOutOfViewCheckInterval = 200;
 #else
 static const uint32_t kDefaultMainThreadInterval = 0;
 static const uint32_t kDefaultLoopingInterval = 0;
+static const uint32_t kDefaultOutOfViewCheckInterval = 0;
 #endif
+
+bool
+KeyframeEffectReadOnly::IsScrolledOutOfView(nsIFrame& aFrame) const
+{
+  // Pages show dozens of animations out of view, in carousels mostly, each
+  // asking on every tick whether its frame is scrolled out of view, which
+  // walks up the frame tree with all the transforms on the way. Reuse the
+  // answer for this many milliseconds (0: ask every time); an animation
+  // scrolled into view starts at most that late.
+  static uint32_t sInterval = kDefaultOutOfViewCheckInterval;
+  static bool sPrefCached = false;
+  if (!sPrefCached) {
+    sPrefCached = true;
+    Preferences::AddUintVarCache(&sInterval,
+                                 "dom.animations.out-of-view-check-interval-ms",
+                                 kDefaultOutOfViewCheckInterval);
+  }
+  if (!sInterval) {
+    return aFrame.IsScrolledOutOfView();
+  }
+  TimeStamp now = aFrame.PresContext()->RefreshDriver()->MostRecentRefresh();
+  if (mOutOfViewCheckFrame != &aFrame || mOutOfViewCheckTime.IsNull() ||
+      now - mOutOfViewCheckTime >= TimeDuration::FromMilliseconds(sInterval) ||
+      now < mOutOfViewCheckTime) {
+    mOutOfView = aFrame.IsScrolledOutOfView();
+    mOutOfViewCheckTime = now;
+    mOutOfViewCheckFrame = &aFrame;
+  }
+  return mOutOfView;
+}
 
 bool
 KeyframeEffectReadOnly::CanThrottleMainThreadUpdate() const

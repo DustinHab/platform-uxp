@@ -405,6 +405,12 @@ protected:
 private:
   nsChangeHint mCumulativeChangeHint;
 
+  // The last answer of IsScrolledOutOfView, for which frame and when
+  // (dom.animations.out-of-view-check-interval-ms).
+  mutable TimeStamp mOutOfViewCheckTime;
+  mutable const nsIFrame* mOutOfViewCheckFrame = nullptr;
+  mutable bool mOutOfView = false;
+
   nsIFrame* GetAnimationFrame() const;
 
   bool CanThrottle() const;
@@ -412,6 +418,8 @@ private:
   // Whether a visible animation on the main thread was updated too recently
   // (dom.animations.main-thread-interval-ms, looping-interval-ms).
   bool CanThrottleMainThreadUpdate() const;
+  // aFrame->IsScrolledOutOfView(), reusing a recent answer on slow machines.
+  bool IsScrolledOutOfView(nsIFrame& aFrame) const;
 
   // Returns true if the computedTiming has changed since the last
   // composition.
