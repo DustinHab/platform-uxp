@@ -4411,6 +4411,13 @@ CollectSubjectSelectors(css::Rule* aRule, nsTArray<nsCSSSelector*>& aSelectors,
     case css::Rule::NAMESPACE_RULE:
     case css::Rule::PAGE_RULE:
       return true;
+    case css::Rule::FONT_FACE_RULE:
+    case css::Rule::COUNTER_STYLE_RULE:
+      // Match no elements. RestyleForCSSRuleChanges marks the font face set
+      // and the counter styles for rebuilding either way, and rebuilding
+      // restyles and reflows what needs it should they have changed
+      // (nsIDocument::FlushUserFontSet, nsPresContext::FlushCounterStyles).
+      return true;
     case css::Rule::KEYFRAMES_RULE:
       // Affects the elements whose animations use the name (besides the
       // ones the sheet's own rules give it to).
@@ -4461,7 +4468,7 @@ CollectSubjectSelectors(css::Rule* aRule, nsTArray<nsCSSSelector*>& aSelectors,
       return true;
     }
     default:
-      // @import, @font-face, @keyframes, @counter-style, @layer, ...
+      // @import, @layer, @font-feature-values, ...
       return false;
   }
 }
