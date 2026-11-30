@@ -975,11 +975,21 @@ KeyframeEffectReadOnly::CanThrottle() const
   }
 
   // We can throttle the animation if the animation is paint only and
-  // the target frame is out of view or the document is in background tabs.
+  // the target frame is out of view, draws nothing, or the document is in
+  // background tabs.
   if (CanIgnoreIfNotVisible()) {
     nsIPresShell* presShell = GetPresShell();
     if ((presShell && !presShell->IsActive()) ||
-        frame->IsScrolledOutOfView()) {
+        frame->IsScrolledOutOfView() ||
+        !frame->StyleVisibility()->IsVisible() ||
+        frame->GetVisualOverflowRect().IsEmpty()) {
+      // A transform animation also changes the overflow region (and so
+      // perhaps scrollbars): update it now and then. Pages show many small
+      // looping transform animations (live badges, spinners) out of view,
+      // each restyled and repainted on every tick otherwise.
+      if (mCumulativeChangeHint & nsChangeHint_UpdatePostTransformOverflow) {
+        return CanThrottleTransformChanges(*frame);
+      }
       return true;
     }
   }
@@ -1348,8 +1358,12 @@ KeyframeEffectReadOnly::CanIgnoreIfNotVisible() const
 
   // FIXME: For further sophisticated optimization we need to check
   // change hint on the segment corresponding to computedTiming.progress.
+  // Transform changes between two transforms only add a post-transform
+  // overflow update, which CanThrottle does periodically.
   return NS_IsHintSubset(
-    mCumulativeChangeHint, nsChangeHint_Hints_CanIgnoreIfNotVisible);
+    mCumulativeChangeHint,
+    nsChangeHint(nsChangeHint_Hints_CanIgnoreIfNotVisible |
+                 nsChangeHint_UpdatePostTransformOverflow));
 }
 
 void
