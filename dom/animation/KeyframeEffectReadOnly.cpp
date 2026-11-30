@@ -14,6 +14,7 @@
 #include "mozilla/EffectSet.h"
 #include "mozilla/FloatingPoint.h" // For IsFinite
 #include "mozilla/LookAndFeel.h" // For LookAndFeel::GetInt
+#include "mozilla/Preferences.h"
 #include "mozilla/KeyframeUtils.h"
 #include "mozilla/StyleAnimationValue.h"
 #include "Layers.h" // For Layer
@@ -994,6 +995,14 @@ KeyframeEffectReadOnly::CanThrottle() const
     }
   }
 
+  // Every update of a visible animation on the main thread repaints: the
+  // display list of the whole visible page is built and compared again,
+  // however small the animated element. On slow machines (a G4 spent 40%
+  // of its time on a 28 px spinner) update at most every few frames.
+  if (CanThrottleMainThreadUpdate()) {
+    return true;
+  }
+
   // First we need to check layer generation and transform overflow
   // prior to the property.mIsRunningOnCompositor check because we should
   // occasionally unthrottle these animations even if the animations are
@@ -1037,6 +1046,50 @@ KeyframeEffectReadOnly::CanThrottle() const
   }
 
   return true;
+}
+
+#if defined(__ppc__) || defined(__POWERPC__)
+static const uint32_t kDefaultMainThreadInterval = 33;   // 30 per second
+static const uint32_t kDefaultLoopingInterval = 67;      // 15 per second
+#else
+static const uint32_t kDefaultMainThreadInterval = 0;
+static const uint32_t kDefaultLoopingInterval = 0;
+#endif
+
+bool
+KeyframeEffectReadOnly::CanThrottleMainThreadUpdate() const
+{
+  // Milliseconds between updates of visible animations on the main thread
+  // (0: every refresh tick), and of the ones repeating forever, which are
+  // mostly decoration (spinners, pulsing badges).
+  static uint32_t sInterval = kDefaultMainThreadInterval;
+  static uint32_t sLoopingInterval = kDefaultLoopingInterval;
+  static bool sPrefsCached = false;
+  if (!sPrefsCached) {
+    sPrefsCached = true;
+    Preferences::AddUintVarCache(&sInterval,
+                                 "dom.animations.main-thread-interval-ms",
+                                 kDefaultMainThreadInterval);
+    Preferences::AddUintVarCache(&sLoopingInterval,
+                                 "dom.animations.looping-interval-ms",
+                                 kDefaultLoopingInterval);
+  }
+  uint32_t interval = IsFinite(SpecifiedTiming().mIterations) ?
+                      sInterval : sLoopingInterval;
+  if (!interval || !mAnimation) {
+    return false;
+  }
+  nsPresContext* presContext = GetPresContext();
+  EffectSet* effectSet = EffectSet::GetEffectSet(mTarget->mElement,
+                                                 mTarget->mPseudoType);
+  if (!presContext || !effectSet) {
+    return false;
+  }
+  TimeStamp lastUpdate =
+    effectSet->AnimationRuleRefreshTime(mAnimation->CascadeLevel());
+  return !lastUpdate.IsNull() &&
+         presContext->RefreshDriver()->MostRecentRefresh() - lastUpdate <
+           TimeDuration::FromMilliseconds(interval);
 }
 
 bool

@@ -409,6 +409,9 @@ private:
 
   bool CanThrottle() const;
   bool CanThrottleTransformChanges(nsIFrame& aFrame) const;
+  // Whether a visible animation on the main thread was updated too recently
+  // (dom.animations.main-thread-interval-ms, looping-interval-ms).
+  bool CanThrottleMainThreadUpdate() const;
 
   // Returns true if the computedTiming has changed since the last
   // composition.
