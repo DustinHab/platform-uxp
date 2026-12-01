@@ -99,6 +99,9 @@ protected:
   // we don't have a refresh driver (e.g. because we are in a display:none
   // iframe).
   mutable TimeStamp mLastRefreshDriverTime;
+  // The refresh time the animations were last ticked at
+  // (dom.animations.timeline-interval-ms).
+  TimeStamp mLastTickTime;
   bool mIsObservingRefreshDriver;
 
   TimeDuration mOriginTime;

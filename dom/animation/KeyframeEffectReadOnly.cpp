@@ -1052,8 +1052,11 @@ KeyframeEffectReadOnly::CanThrottle() const
 }
 
 #if defined(__ppc__) || defined(__POWERPC__)
-static const uint32_t kDefaultMainThreadInterval = 33;   // 30 per second
-static const uint32_t kDefaultLoopingInterval = 67;      // 15 per second
+// Every other and every fourth refresh at 60 per second (30 and 15 per
+// second); a little below 33 and 67 ms so that refreshes arriving slightly
+// early are not left out.
+static const uint32_t kDefaultMainThreadInterval = 30;
+static const uint32_t kDefaultLoopingInterval = 60;
 static const uint32_t kDefaultOutOfViewCheckInterval = 200;
 #else
 static const uint32_t kDefaultMainThreadInterval = 0;

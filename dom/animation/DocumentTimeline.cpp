@@ -12,9 +12,17 @@
 #include "nsIPresShell.h"
 #include "nsPresContext.h"
 #include "nsRefreshDriver.h"
+#include "mozilla/Preferences.h"
 
 namespace mozilla {
 namespace dom {
+
+#if defined(__ppc__) || defined(__POWERPC__)
+// Every other refresh at 60 per second.
+static const uint32_t kDefaultTickInterval = 30;
+#else
+static const uint32_t kDefaultTickInterval = 0;
+#endif
 
 NS_IMPL_CYCLE_COLLECTION_CLASS(DocumentTimeline)
 NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN_INHERITED(DocumentTimeline,
@@ -151,6 +159,28 @@ DocumentTimeline::WillRefresh(mozilla::TimeStamp aTime)
   MOZ_ASSERT(mIsObservingRefreshDriver);
   MOZ_ASSERT(GetRefreshDriver(),
              "Should be able to reach refresh driver from within WillRefresh");
+
+  // Ticking walks all animations of the document, hundreds on some news
+  // pages, whether they need updating or not; on a G4 that alone kept the
+  // processor a quarter busy on a page at rest. On slow machines tick at
+  // most every this many milliseconds (0: on every refresh); animations
+  // visible on the main thread are not updated more often than every 33 ms
+  // there anyway (dom.animations.main-thread-interval-ms), and their time
+  // comes from the refresh driver, so skipping ticks only delays updates
+  // and events.
+  static uint32_t sTickInterval = kDefaultTickInterval;
+  static bool sPrefCached = false;
+  if (!sPrefCached) {
+    sPrefCached = true;
+    Preferences::AddUintVarCache(&sTickInterval,
+                                 "dom.animations.timeline-interval-ms",
+                                 kDefaultTickInterval);
+  }
+  if (sTickInterval && !mLastTickTime.IsNull() && aTime >= mLastTickTime &&
+      aTime - mLastTickTime < TimeDuration::FromMilliseconds(sTickInterval)) {
+    return;
+  }
+  mLastTickTime = aTime;
 
   bool needsTicks = false;
   nsTArray<Animation*> animationsToRemove(mAnimations.Count());
