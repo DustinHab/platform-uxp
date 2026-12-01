@@ -1054,11 +1054,14 @@ KeyframeEffectReadOnly::CanThrottle() const
 }
 
 #if defined(__ppc__) || defined(__POWERPC__)
-// Every other and every fourth refresh at 60 per second (30 and 15 per
-// second); a little below 33 and 67 ms so that refreshes arriving slightly
-// early are not left out.
+// With the document timeline ticking every 33.3 ms (every other refresh at
+// 60 per second): every tick for animations ending some time, 30 updates a
+// second, every third for those repeating forever, 10 a second, which are
+// decoration mostly and cost a G4 a fifth of its time each when visible
+// (a spinner at 15 updates a second took a quarter). A little below 33 and
+// 100 ms so that ticks arriving slightly early are not left out.
 static const uint32_t kDefaultMainThreadInterval = 30;
-static const uint32_t kDefaultLoopingInterval = 60;
+static const uint32_t kDefaultLoopingInterval = 80;
 static const uint32_t kDefaultOutOfViewCheckInterval = 200;
 #else
 static const uint32_t kDefaultMainThreadInterval = 0;
@@ -1493,11 +1496,15 @@ KeyframeEffectReadOnly::CanIgnoreIfNotVisible() const
   // FIXME: For further sophisticated optimization we need to check
   // change hint on the segment corresponding to computedTiming.progress.
   // Transform changes between two transforms only add a post-transform
-  // overflow update, which CanThrottle does periodically.
+  // overflow update, which CanThrottle does periodically. A change of the
+  // background position only schedules a paint: loading placeholders with a
+  // shimmer moving their background forever are common, and were restyled
+  // and repainted on every update out of view.
   return NS_IsHintSubset(
     mCumulativeChangeHint,
     nsChangeHint(nsChangeHint_Hints_CanIgnoreIfNotVisible |
-                 nsChangeHint_UpdatePostTransformOverflow));
+                 nsChangeHint_UpdatePostTransformOverflow |
+                 nsChangeHint_UpdateBackgroundPosition));
 }
 
 void
