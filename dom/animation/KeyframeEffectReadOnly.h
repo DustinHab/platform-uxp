@@ -410,6 +410,9 @@ private:
   mutable TimeStamp mOutOfViewCheckTime;
   mutable const nsIFrame* mOutOfViewCheckFrame = nullptr;
   mutable bool mOutOfView = false;
+  // When a transform animation was last found unable to change the overflow
+  // region the scrollbars show (CanThrottleTransformChanges).
+  mutable TimeStamp mOverflowContainedCheckTime;
 
   nsIFrame* GetAnimationFrame() const;
 

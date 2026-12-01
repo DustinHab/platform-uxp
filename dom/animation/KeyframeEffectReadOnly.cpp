@@ -23,8 +23,10 @@
 #include "nsCSSPropertyIDSet.h"
 #include "nsCSSProps.h" // For nsCSSProps::PropHasFlags
 #include "nsCSSPseudoElements.h" // For CSSPseudoElementType
+#include "nsFrame.h" // For nsFrame::ShouldApplyOverflowClipping
 #include "nsIPresShell.h"
 #include "nsIScriptError.h"
+#include "nsIScrollableFrame.h"
 #include "nsRefreshDriver.h"
 
 namespace mozilla {
@@ -1064,6 +1066,30 @@ static const uint32_t kDefaultLoopingInterval = 0;
 static const uint32_t kDefaultOutOfViewCheckInterval = 0;
 #endif
 
+// Whether the overflow of aFrame cannot reach aScrollFrame: a frame between
+// them is a scroll frame (one without scrollbars, as aScrollFrame is the
+// nearest with them), or clips its overflow on both axes.
+static bool
+IsOverflowContained(nsIFrame& aFrame, nsIFrame* aScrollFrame)
+{
+  for (nsIFrame* f = aFrame.GetParent(); f && f != aScrollFrame;
+       f = f->GetParent()) {
+    nsIScrollableFrame* scrollable = do_QueryFrame(f);
+    if (scrollable) {
+      return true;
+    }
+    const nsStyleDisplay* disp = f->StyleDisplay();
+    bool clipsX = disp->mOverflowX == NS_STYLE_OVERFLOW_HIDDEN ||
+                  disp->mOverflowX == NS_STYLE_OVERFLOW_CLIP;
+    bool clipsY = disp->mOverflowY == NS_STYLE_OVERFLOW_HIDDEN ||
+                  disp->mOverflowY == NS_STYLE_OVERFLOW_CLIP;
+    if (clipsX && clipsY && nsFrame::ShouldApplyOverflowClipping(f, disp)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool
 KeyframeEffectReadOnly::IsScrolledOutOfView(nsIFrame& aFrame) const
 {
@@ -1163,11 +1189,28 @@ KeyframeEffectReadOnly::CanThrottleTransformChanges(nsIFrame& aFrame) const
     return true;
   }
 
+  // The overflow was found to be contained (below) a moment ago.
+  if (!mOverflowContainedCheckTime.IsNull() &&
+      now >= mOverflowContainedCheckTime &&
+      now - mOverflowContainedCheckTime < OverflowRegionRefreshInterval()) {
+    return true;
+  }
+
   // If the nearest scrollable ancestor has overflow:hidden,
   // we don't care about overflow.
   nsIScrollableFrame* scrollable =
     nsLayoutUtils::GetNearestScrollableFrame(&aFrame);
   if (!scrollable) {
+    return true;
+  }
+
+  // Nor if a frame on the way up to it clips the overflow: an <svg> element
+  // (overflow is hidden there by default), an element with its overflow
+  // clipped on both axes, or a scroll frame without scrollbars. Pages show
+  // many such animations: a news site kept 423 spinning icons in <svg>
+  // elements out of view, each restyled and repainted five times a second.
+  if (IsOverflowContained(aFrame, do_QueryFrame(scrollable))) {
+    mOverflowContainedCheckTime = now;
     return true;
   }
 
